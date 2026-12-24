@@ -1,0 +1,21 @@
+# Checkov configuration. Used identically in CI and on a developer machine:
+#   checkov --config-file .checkov.yaml
+#
+# There is no soft-fail and no global skip list: any failed check fails the
+# build. The few justified exceptions are written next to the resource they
+# apply to (see infrastructure/terraform/main.tf) so a reviewer sees the
+# reason in the same diff.
+directory:
+  - .
+framework:
+  - terraform
+  - dockerfile
+  - github_actions
+skip-path:
+  - .venv
+compact: true
+quiet: true
+output:
+  - cli
+  - sarif
+output-file-path: console,security/reports/checkov.sarif

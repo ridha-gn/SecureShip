@@ -1,0 +1,11 @@
+# Gitleaks configuration.
+# Start from the default rule set maintained by the Gitleaks project, which
+# covers cloud provider keys, tokens, private keys and generic credentials.
+title = "SecureShip secret detection"
+
+[extend]
+useDefault = true
+
+# Deliberately no allowlist. If a finding is a false positive, the preferred
+# fix is to change the code. An allowlist entry must be justified in a commit
+# message and reviewed like any other change.

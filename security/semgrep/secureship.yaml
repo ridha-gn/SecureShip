@@ -1,0 +1,71 @@
+# Project-specific Semgrep rules.
+#
+# The public rule packs (p/python, p/owasp-top-ten...) catch generic problems.
+# These rules encode decisions made for THIS codebase, so a future change
+# cannot quietly undo them. Each rule is tested in secureship.py (run: semgrep test security/semgrep).
+rules:
+  - id: secureship-secret-compared-without-constant-time
+    languages: [python]
+    severity: ERROR
+    message: >-
+      A secret is compared with == or !=. The time this takes depends on how
+      many leading characters match, which lets an attacker guess the secret
+      one character at a time. Use secrets.compare_digest() instead.
+    metadata:
+      cwe: "CWE-208: Observable Timing Discrepancy"
+      category: security
+    pattern-either:
+      - pattern: $X == $S.get_secret_value()
+      - pattern: $S.get_secret_value() == $X
+      - pattern: $X != $S.get_secret_value()
+      - pattern: $S.get_secret_value() != $X
+
+  - id: secureship-secret-written-to-log
+    languages: [python]
+    severity: ERROR
+    message: >-
+      A secret value is written to a log or to standard output. Logs are
+      copied to many systems and read by many people. Log that a secret is
+      present, never its value.
+    metadata:
+      cwe: "CWE-532: Insertion of Sensitive Information into Log File"
+      category: security
+    pattern-either:
+      - pattern: print(..., $S.get_secret_value(), ...)
+      - pattern: print(..., f"...{$S.get_secret_value()}...", ...)
+      - patterns:
+          - pattern-either:
+              - pattern: $LOGGER.$LEVEL(..., $S.get_secret_value(), ...)
+              - pattern: $LOGGER.$LEVEL(..., f"...{$S.get_secret_value()}...", ...)
+          # Only logging calls: without this, any method that receives the
+          # secret (including the correct secrets.compare_digest) is reported.
+          - metavariable-regex:
+              metavariable: $LEVEL
+              regex: ^(debug|info|warning|error|exception|critical|log)$
+
+  - id: secureship-cors-wildcard-origin
+    languages: [python]
+    severity: ERROR
+    message: >-
+      CORS is configured to accept every origin. Any website could then call
+      this API from a visitor's browser. List the allowed origins explicitly.
+    metadata:
+      cwe: "CWE-942: Permissive Cross-domain Policy with Untrusted Domains"
+      owasp: "A05:2021 - Security Misconfiguration"
+      category: security
+    pattern: $APP.add_middleware(CORSMiddleware, ..., allow_origins=[..., "*", ...], ...)
+
+  - id: secureship-debug-mode-enabled
+    languages: [python]
+    severity: WARNING
+    message: >-
+      Debug or auto-reload mode is enabled. Debug mode returns stack traces
+      to clients, which reveals file paths, library versions and code.
+    metadata:
+      cwe: "CWE-489: Active Debug Code"
+      owasp: "A05:2021 - Security Misconfiguration"
+      category: security
+    pattern-either:
+      - pattern: FastAPI(..., debug=True, ...)
+      - pattern: uvicorn.run(..., reload=True, ...)
+      - pattern: uvicorn.run(..., debug=True, ...)

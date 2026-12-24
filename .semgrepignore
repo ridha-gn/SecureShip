@@ -1,0 +1,6 @@
+# Paths Semgrep does not scan. Kept short on purpose: application code,
+# tests, the Dockerfile and the workflows are all scanned.
+.venv/
+security/reports/
+# Intentionally insecure fixtures used to test the custom rules.
+security/semgrep/*.py
