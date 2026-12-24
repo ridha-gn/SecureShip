@@ -50,14 +50,14 @@ Branch `demo/public-bucket` sets the four S3 public access block settings to
 | Case | Fix |
 |---|---|
 | Leaked credential | Read the key from an environment variable. Then **rewrite the branch** so the commit containing the key no longer exists, and force-push |
-| Command injection | Pass arguments as a list with no shell and validate the host, or remove the endpoint |
-| Public bucket | Set the four public access block settings back to `true` |
+| Command injection | Remove the shell command. Accept only a public IP address and open a TCP connection with the standard library |
+| Public bucket | Set the four public access block settings back to `true`. Give read access to named partner AWS accounts instead |
 
 After the fix is pushed, the checks pass and the gate reports `PASSED`.
 
 ### Why the secret needs more than a new commit
 
-Gitleaks scans the whole history. If the key is removed in a second commit,
+Gitleaks scans the whole history of the branch. If the key is removed in a second commit,
 the first commit still contains it and the gate still fails. That is the
 correct behaviour: the key is still readable by anyone who clones the
 repository. In a real incident the order is:
@@ -80,4 +80,32 @@ sed 's/= true/= false/' infrastructure/terraform/main.tf > /tmp/main.tf
 checkov -f /tmp/main.tf --framework terraform --compact
 ```
 
-<!-- DEMO-LINKS -->
+## What happened in this repository
+
+These are the real pull requests and runs. The finding text is copied from
+the job logs.
+
+| Case | Pull request | Blocked run | Finding | Passing run after the fix | Outcome |
+|---|---|---|---|---|---|
+| 2a | [#1](https://github.com/ridha-gn/SecureShip/pull/1) | [run 9](https://github.com/ridha-gn/SecureShip/actions/runs/51664356957) | Gitleaks `generic-api-key` in `app/payment_client.py`, line 10. Value shown as `REDACTED` | [run 15](https://github.com/ridha-gn/SecureShip/actions/runs/51665995017) | Closed without merging |
+| 2b | [#2](https://github.com/ridha-gn/SecureShip/pull/2) | [run 10](https://github.com/ridha-gn/SecureShip/actions/runs/51664362332) | Semgrep `subprocess-shell-true` (Blocking) in `app/routes/diagnostics.py`, line 19. Ruff `S602` on the same line | [run 14](https://github.com/ridha-gn/SecureShip/actions/runs/51665975268) | Closed without merging |
+| 2c | [#3](https://github.com/ridha-gn/SecureShip/pull/3) | [run 11](https://github.com/ridha-gn/SecureShip/actions/runs/51664370328) | Checkov `CKV_AWS_53`, `CKV_AWS_54`, `CKV_AWS_55`, `CKV_AWS_56`, `CKV2_AWS_6`: 31 passed, 5 failed | [run 12](https://github.com/ridha-gn/SecureShip/actions/runs/51665813784) | Merged, then deployed |
+
+While a pull request was blocked, GitHub refused to merge it:
+
+```text
+X Pull request ridha-gn/SecureShip#1 is not mergeable: the base branch policy prohibits the merge.
+```
+
+After #3 was merged, [run 16](https://github.com/ridha-gn/SecureShip/actions/runs/51666769425) passed on
+`main` and published the scanned image. The live `/info` endpoint then
+reported that commit, `91f38cc`.
+
+### Two things that went wrong, and what they taught
+
+- **One leak failed every pull request.** The first runs of #2 and #3
+  (runs 5 and 6) also failed secret detection. Gitleaks was scanning every
+  branch, so it found the key on the other demo branch.
+  [#4](https://github.com/ridha-gn/SecureShip/pull/4) scoped the scan to the history of the change under test.
+- **The fix for #2 failed once.** Run 13 failed on a lint finding in the new
+  test file. The gate applies to fixes as well, and the next push passed.
