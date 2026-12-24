@@ -109,7 +109,7 @@ DEMO_FINDINGS = (
         title="[sample] Outdated base image package",
         severity=Severity.LOW,
         scanner=Scanner.TRIVY,
-        resource="python:3.14-slim",
+        resource="python:3.14-alpine",
         description="Sample data. Low severity findings are reported but do not block.",
     ),
 )

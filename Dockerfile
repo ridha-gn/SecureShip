@@ -1,11 +1,15 @@
 # syntax=docker/dockerfile:1
 
+# Alpine is used because it ships far fewer packages than the Debian images,
+# which means far fewer known vulnerabilities to carry (see docs/STUDY-GUIDE.md
+# for the measured comparison).
+#
 # The base image is pinned by digest (in both stages) so every build starts
 # from exactly the same bytes. Dependabot opens a pull request when a newer
 # digest is published.
 
 # --- Stage 1: install dependencies -------------------------------------------
-FROM python:3.14-slim@sha256:6d1ef73b35eb9aa9e2e268517bc82e2e8ec7a74dbac397b46c70b020331084d0 AS builder
+FROM python:3.14-alpine@sha256:9d944bbbe74e157fd2489f44c5217fdf29c5edde90a11f1a99626570ae0ce193 AS builder
 
 ENV PIP_NO_CACHE_DIR=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1
@@ -20,7 +24,7 @@ COPY requirements.txt .
 RUN pip --python /opt/venv/bin/python install --require-hashes --requirement requirements.txt
 
 # --- Stage 2: runtime image ---------------------------------------------------
-FROM python:3.14-slim@sha256:6d1ef73b35eb9aa9e2e268517bc82e2e8ec7a74dbac397b46c70b020331084d0 AS runtime
+FROM python:3.14-alpine@sha256:9d944bbbe74e157fd2489f44c5217fdf29c5edde90a11f1a99626570ae0ce193 AS runtime
 
 ARG COMMIT_SHA=unknown
 
@@ -36,13 +40,16 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     SECURESHIP_ENVIRONMENT=production \
     SECURESHIP_COMMIT_SHA=${COMMIT_SHA}
 
-# pip is a build tool, not a runtime dependency. Removing it means code running
-# in the container cannot install anything, and takes pip's bundled libraries
-# (one of which Trivy reports as vulnerable) out of the running filesystem.
-# Then create a dedicated unprivileged user with no home and no login shell.
-RUN pip uninstall --yes pip \
-    && groupadd --system --gid 10001 app \
-    && useradd --system --uid 10001 --gid app --no-create-home --shell /usr/sbin/nologin app
+# 1. Apply the security updates Alpine has published since the base image was
+#    built. Trivy reports these as fixable, so they would fail the gate.
+# 2. Remove pip. It is a build tool, not a runtime dependency: without it,
+#    code running in the container cannot install anything, and pip's bundled
+#    libraries (one of which Trivy reports as vulnerable) leave the filesystem.
+# 3. Create a dedicated unprivileged user with no home and no login shell.
+RUN apk upgrade --no-cache \
+    && pip uninstall --yes pip \
+    && addgroup -S -g 10001 app \
+    && adduser -S -D -H -u 10001 -G app -s /sbin/nologin app
 
 WORKDIR /app
 
