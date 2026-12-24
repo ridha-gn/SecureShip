@@ -14,10 +14,10 @@ All thresholds are variables at the top of
 | Gate | Blocks when | Variable |
 |---|---|---|
 | Tests and lint | Any test fails, coverage < 90%, or lint fails | `fail_under` in `pyproject.toml` |
-| Semgrep | Any finding rated `ERROR` or `WARNING` | `SEMGREP_BLOCKING_SEVERITIES` |
+| Semgrep | Any finding rated `ERROR` or `WARNING` | `GATE_SEMGREP_SEVERITIES` |
 | Gitleaks | Any secret in any commit | none: there is no acceptable number of leaked secrets |
 | Checkov | Any failed check, or invalid Terraform | none: skips are written inline |
-| Trivy | Any `HIGH` or `CRITICAL` vulnerability with a fix | `TRIVY_BLOCKING_SEVERITIES`, `TRIVY_IGNORE_UNFIXED` |
+| Trivy | Any `HIGH` or `CRITICAL` vulnerability with a fix | `GATE_IMAGE_SEVERITIES`, `GATE_IMAGE_IGNORE_UNFIXED` |
 | Security Gate | Any gate above is not `success` | none |
 
 ## 1. Tests and lint
@@ -95,7 +95,9 @@ reason, in [`main.tf`](../infrastructure/terraform/main.tf):
 | `CKV_AWS_145` KMS encryption | log bucket | Uses SSE-S3, the mode AWS documents for access-log destinations |
 
 A skip is visible in the pull request diff, so adding one is a reviewed
-decision, not a hidden setting.
+decision, not a hidden setting. The same six items appear in the repository's
+Security tab as alerts dismissed with the reason above, which leaves an audit
+trail of who accepted each risk and when.
 
 ## 5. Trivy (container image)
 
@@ -112,7 +114,7 @@ recorded: the first Trivy step writes every finding at every severity to the
 
 **The trade-off, stated plainly:** an image can pass this gate while
 containing known `HIGH` vulnerabilities that have no fix yet. Set
-`TRIVY_IGNORE_UNFIXED` to `"false"` to block on those as well.
+`GATE_IMAGE_IGNORE_UNFIXED` to `"false"` to block on those as well.
 
 **Exceptions:** none. There is no `.trivyignore` file.
 

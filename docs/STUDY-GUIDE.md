@@ -74,7 +74,8 @@ its message, validation errors must not echo input, writes need a key.
 
 **How it works**
 
-- **Base image pinned by digest** (`python:3.14-slim@sha256:...`). A tag can be moved to different content; a digest cannot.
+- **Alpine base image pinned by digest** (`python:3.14-alpine@sha256:...`). A tag can be moved to different content; a digest cannot.
+- `apk upgrade` applies the security fixes Alpine published after the base image was built.
 - **Stage 1 (builder)** installs dependencies into a virtual environment with `pip install --require-hashes`.
 - **Stage 2 (runtime)** copies only the virtual environment and `app/`. pip is uninstalled.
 - A dedicated user (UID 10001) runs the process. Files are owned by root, so the process cannot modify its own code.
@@ -166,9 +167,16 @@ compares versions with vulnerability databases.
 fails. The second run is the gate: `HIGH,CRITICAL`, `ignore-unfixed`,
 `exit-code 1`.
 
-**A real finding from this project:** Trivy reported a `HIGH` CVE in a
-library bundled inside pip in the official Python image. The fix was to
-remove pip from the runtime image, not to add an ignore rule.
+**Real findings from this project** (Trivy 0.77, measured 2026-12-24):
+
+| Base image | Known vulnerabilities | HIGH | With a fix available |
+|---|---|---|---|
+| `python:3.14-slim` (Debian 13) | 217 | 54 | 3 |
+| `python:3.14-alpine` (Alpine 3.25) | 16 | 5 | 16 |
+
+- The project started on the Debian slim image. It passed the gate, but only because almost none of its 217 known issues had a fix. Moving to Alpine removed most of them, and every remaining one could be fixed with `apk upgrade`.
+- Trivy also reported a `HIGH` CVE in a library bundled inside pip. The fix was to remove pip from the runtime image, not to add an ignore rule.
+- A workflow variable named `TRIVY_IGNORE_UNFIXED` silently filtered the "full" report too, because Trivy reads every `TRIVY_*` environment variable as configuration. The variables were renamed.
 
 **Interview questions**
 
@@ -176,6 +184,7 @@ remove pip from the runtime image, not to add an ignore rule.
 - *Why ignore unfixed vulnerabilities in the gate?* A gate should fail only when someone can act. Unfixed issues are still reported.
 - *The image passed yesterday and fails today with no code change. Why?* A new CVE was published. This is why images should also be rescanned on a schedule.
 - *How do you reduce image vulnerabilities?* Smaller base images, fewer packages, regular rebuilds, removing build tools.
+- *`apk upgrade` makes builds less reproducible. Why accept that?* Two builds on different days can contain different patch versions. That is a deliberate trade: shipping published security fixes matters more here than bit-for-bit reproducibility, and the SBOM records exactly what each build contains.
 
 ---
 
