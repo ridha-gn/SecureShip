@@ -1,0 +1,7 @@
+# Deny everything, then allow only what the image needs. A new file can
+# never leak into the image by accident (.env, .git, reports, tests...).
+*
+!app/
+!requirements.txt
+**/__pycache__/
+**/*.pyc
