@@ -32,3 +32,14 @@ variable "log_retention_days" {
   type        = number
   default     = 365
 }
+
+variable "partner_account_ids" {
+  description = "AWS account IDs of partners allowed to read artifacts. Access is granted to these accounts only; the bucket is never public."
+  type        = list(string)
+  default     = []
+
+  validation {
+    condition     = alltrue([for id in var.partner_account_ids : can(regex("^[0-9]{12}$", id))])
+    error_message = "Each partner account ID must be exactly 12 digits."
+  }
+}

@@ -24,7 +24,7 @@ resource "aws_kms_key" "artifacts" {
 
   policy = jsonencode({
     Version = "2012-10-17"
-    Statement = [
+    Statement = concat([
       {
         Sid       = "AccountAdministration"
         Effect    = "Allow"
@@ -32,7 +32,15 @@ resource "aws_kms_key" "artifacts" {
         Action    = "kms:*"
         Resource  = "*"
       }
-    ]
+      ], [
+      for account_id in var.partner_account_ids : {
+        Sid       = "PartnerDecrypt${account_id}"
+        Effect    = "Allow"
+        Principal = { AWS = "arn:aws:iam::${account_id}:root" }
+        Action    = ["kms:Decrypt", "kms:DescribeKey"]
+        Resource  = "*"
+      }
+    ])
   })
 }
 
@@ -126,7 +134,7 @@ resource "aws_s3_bucket_policy" "artifacts" {
 
   policy = jsonencode({
     Version = "2012-10-17"
-    Statement = [
+    Statement = concat([
       {
         Sid       = "DenyInsecureTransport"
         Effect    = "Deny"
@@ -140,7 +148,20 @@ resource "aws_s3_bucket_policy" "artifacts" {
           Bool = { "aws:SecureTransport" = "false" }
         }
       }
-    ]
+      ], [
+      # Partners download artifacts as named AWS accounts. The bucket stays
+      # private: access is granted to specific principals, never to "*".
+      for account_id in var.partner_account_ids : {
+        Sid       = "PartnerRead${account_id}"
+        Effect    = "Allow"
+        Principal = { AWS = "arn:aws:iam::${account_id}:root" }
+        Action    = ["s3:GetObject", "s3:ListBucket"]
+        Resource = [
+          aws_s3_bucket.artifacts.arn,
+          "${aws_s3_bucket.artifacts.arn}/*",
+        ]
+      }
+    ])
   })
 
   depends_on = [aws_s3_bucket_public_access_block.artifacts]
