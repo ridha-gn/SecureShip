@@ -14,9 +14,11 @@ on:
 permissions:
   contents: read
 
+# One run per branch at a time. Runs are queued, never cancelled, so a
+# deployment on main is never interrupted half-way.
 concurrency:
   group: pipeline-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: false
 
 env:
   PYTHON_VERSION: "3.14"
@@ -27,16 +29,19 @@ env:
   CHECKOV_VERSION: "3.4.17"
   GITLEAKS_VERSION: "8.30.1"
   GITLEAKS_SHA256: "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"
-  TRIVY_VERSION: "v0.77.0"
+  IMAGE_SCANNER_VERSION: "v0.77.0" # Trivy
   TERRAFORM_VERSION: "1.17.3"
 
   # --- Security gate thresholds (explained in docs/SECURITY-GATES.md) ---------
   # Semgrep: findings at these severities fail the build.
-  SEMGREP_BLOCKING_SEVERITIES: "ERROR WARNING"
+  GATE_SEMGREP_SEVERITIES: "ERROR WARNING"
   # Trivy: vulnerabilities at these severities fail the build...
-  TRIVY_BLOCKING_SEVERITIES: "HIGH,CRITICAL"
+  GATE_IMAGE_SEVERITIES: "HIGH,CRITICAL"
   # ...but only when a fixed version exists, so the team can act on them.
-  TRIVY_IGNORE_UNFIXED: "true"
+  GATE_IMAGE_IGNORE_UNFIXED: "true"
+  # Note: none of these names may start with TRIVY_. Trivy reads every
+  # TRIVY_* environment variable as configuration, so a variable such as
+  # TRIVY_IGNORE_UNFIXED would silently filter the full report as well.
 
 jobs:
   # ---------------------------------------------------------------------------
@@ -111,7 +116,7 @@ jobs:
         run: |
           mkdir -p security/reports
           severity_flags=()
-          for level in ${SEMGREP_BLOCKING_SEVERITIES}; do
+          for level in ${GATE_SEMGREP_SEVERITIES}; do
             severity_flags+=(--severity "${level}")
           done
           semgrep scan \
@@ -309,7 +314,7 @@ jobs:
       - name: Trivy - full vulnerability report (does not block)
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
-          version: ${{ env.TRIVY_VERSION }}
+          version: ${{ env.IMAGE_SCANNER_VERSION }}
           image-ref: ${{ env.IMAGE }}
           format: sarif
           output: trivy.sarif
@@ -318,12 +323,12 @@ jobs:
       - name: Trivy - security gate
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
-          version: ${{ env.TRIVY_VERSION }}
+          version: ${{ env.IMAGE_SCANNER_VERSION }}
           skip-setup-trivy: true
           image-ref: ${{ env.IMAGE }}
           format: table
-          severity: ${{ env.TRIVY_BLOCKING_SEVERITIES }}
-          ignore-unfixed: ${{ env.TRIVY_IGNORE_UNFIXED }}
+          severity: ${{ env.GATE_IMAGE_SEVERITIES }}
+          ignore-unfixed: ${{ env.GATE_IMAGE_IGNORE_UNFIXED }}
           exit-code: "1"
 
       - name: Publish findings to the Security tab
