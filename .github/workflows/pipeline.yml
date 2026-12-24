@@ -1,0 +1,521 @@
+name: SecureShip Pipeline
+
+# Runs on every pull request to main and on every push to main.
+# Only a push to main can deploy, and only after the Security Gate passes.
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+# Least privilege: every job starts read-only. A job that needs more
+# (uploading scan results, pushing the image) asks for it explicitly.
+permissions:
+  contents: read
+
+concurrency:
+  group: pipeline-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  PYTHON_VERSION: "3.14"
+  IMAGE: secureship:${{ github.sha }}
+
+  # --- Tool versions (pinned so a scan is reproducible) -----------------------
+  SEMGREP_VERSION: "1.190.0"
+  CHECKOV_VERSION: "3.4.17"
+  GITLEAKS_VERSION: "8.30.1"
+  GITLEAKS_SHA256: "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"
+  TRIVY_VERSION: "v0.77.0"
+  TERRAFORM_VERSION: "1.17.3"
+
+  # --- Security gate thresholds (explained in docs/SECURITY-GATES.md) ---------
+  # Semgrep: findings at these severities fail the build.
+  SEMGREP_BLOCKING_SEVERITIES: "ERROR WARNING"
+  # Trivy: vulnerabilities at these severities fail the build...
+  TRIVY_BLOCKING_SEVERITIES: "HIGH,CRITICAL"
+  # ...but only when a fixed version exists, so the team can act on them.
+  TRIVY_IGNORE_UNFIXED: "true"
+
+jobs:
+  # ---------------------------------------------------------------------------
+  test:
+    name: Tests and lint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-dev.txt
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --require-hashes --requirement requirements.txt
+          python -m pip install --requirement requirements-dev.txt
+
+      - name: Lint
+        run: |
+          ruff check .
+          ruff format --check .
+
+      - name: Run tests with coverage
+        run: pytest --cov --cov-report=term-missing --cov-report=xml --junitxml=junit.xml
+
+      - name: Upload test reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-reports
+          path: |
+            junit.xml
+            coverage.xml
+          if-no-files-found: warn
+
+  # ---------------------------------------------------------------------------
+  sast:
+    name: SAST (Semgrep)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      security-events: write # publish findings to the Security tab
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+
+      - name: Install Semgrep
+        run: python -m pip install "semgrep==${SEMGREP_VERSION}"
+
+      - name: Test the custom rules
+        run: semgrep test security/semgrep
+
+      - name: Scan source code
+        run: |
+          mkdir -p security/reports
+          severity_flags=()
+          for level in ${SEMGREP_BLOCKING_SEVERITIES}; do
+            severity_flags+=(--severity "${level}")
+          done
+          semgrep scan \
+            --config p/python \
+            --config p/security-audit \
+            --config p/owasp-top-ten \
+            --config p/dockerfile \
+            --config p/github-actions \
+            --config security/semgrep \
+            "${severity_flags[@]}" \
+            --metrics off \
+            --sarif-output security/reports/semgrep.sarif \
+            --error
+
+      - name: Publish findings to the Security tab
+        if: always() && hashFiles('security/reports/semgrep.sarif') != ''
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          sarif_file: security/reports/semgrep.sarif
+          category: semgrep
+
+      - name: Upload report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: semgrep-report
+          path: security/reports/semgrep.sarif
+          if-no-files-found: warn
+
+  # ---------------------------------------------------------------------------
+  secrets:
+    name: Secret detection (Gitleaks)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - name: Checkout with full history
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # A secret that was committed and later deleted is still in the
+          # history, so every commit is scanned, not only the latest files.
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install Gitleaks (checksum verified)
+        run: |
+          archive="gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          curl --fail --silent --show-error --location --output "${RUNNER_TEMP}/${archive}" \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/${archive}"
+          echo "${GITLEAKS_SHA256}  ${RUNNER_TEMP}/${archive}" | sha256sum --check
+          mkdir -p "${RUNNER_TEMP}/gitleaks"
+          tar --extract --gzip --file "${RUNNER_TEMP}/${archive}" --directory "${RUNNER_TEMP}/gitleaks" gitleaks
+          echo "${RUNNER_TEMP}/gitleaks" >> "${GITHUB_PATH}"
+
+      - name: Scan git history
+        run: |
+          mkdir -p security/reports
+          # --redact keeps the secret value itself out of logs and reports.
+          gitleaks git \
+            --redact \
+            --verbose \
+            --no-banner \
+            --report-format sarif \
+            --report-path security/reports/gitleaks.sarif \
+            --exit-code 1
+
+      - name: Publish findings to the Security tab
+        if: always() && hashFiles('security/reports/gitleaks.sarif') != ''
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          sarif_file: security/reports/gitleaks.sarif
+          category: gitleaks
+
+      - name: Upload report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: gitleaks-report
+          path: security/reports/gitleaks.sarif
+          if-no-files-found: warn
+
+  # ---------------------------------------------------------------------------
+  iac:
+    name: IaC security (Checkov)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+          terraform_wrapper: false
+
+      # No AWS credentials exist anywhere in this project. "validate" checks
+      # that the configuration is correct without contacting AWS.
+      - name: Check Terraform formatting and validity
+        working-directory: infrastructure/terraform
+        run: |
+          terraform fmt -check -recursive
+          terraform init -backend=false -input=false
+          terraform validate
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+
+      - name: Install Checkov
+        run: python -m pip install "checkov==${CHECKOV_VERSION}"
+
+      - name: Scan Terraform, Dockerfile and workflows
+        run: checkov --config-file .checkov.yaml
+
+      - name: Publish findings to the Security tab
+        if: always() && hashFiles('security/reports/checkov.sarif') != ''
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          sarif_file: security/reports/checkov.sarif
+          category: checkov
+
+      - name: Upload report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: checkov-report
+          path: security/reports/checkov.sarif
+          if-no-files-found: warn
+
+  # ---------------------------------------------------------------------------
+  image:
+    name: Build, scan image (Trivy) and SBOM (Syft)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      security-events: write
+    outputs:
+      image-id: ${{ steps.inspect.outputs.image-id }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          load: true
+          tags: ${{ env.IMAGE }}
+          build-args: |
+            COMMIT_SHA=${{ github.sha }}
+          provenance: false
+          sbom: false
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Record image ID
+        id: inspect
+        run: echo "image-id=$(docker image inspect --format '{{.Id}}' "${IMAGE}")" >> "${GITHUB_OUTPUT}"
+
+      - name: Smoke test the container
+        run: |
+          docker run --detach --name secureship --publish 8000:8000 "${IMAGE}"
+          for attempt in $(seq 1 30); do
+            status="$(docker inspect --format '{{.State.Health.Status}}' secureship)"
+            [ "${status}" = "healthy" ] && break
+            sleep 2
+          done
+          docker logs secureship
+          [ "${status}" = "healthy" ] || { echo "::error::Container never became healthy"; exit 1; }
+
+          # The container must not run as root.
+          uid="$(docker exec secureship id -u)"
+          [ "${uid}" != "0" ] || { echo "::error::Container is running as root"; exit 1; }
+
+          # The running build must report the commit it was built from.
+          commit="$(curl --fail --silent http://127.0.0.1:8000/info | jq --raw-output .commit_sha)"
+          [ "${commit}" = "${GITHUB_SHA}" ] || { echo "::error::/info reports ${commit}"; exit 1; }
+          docker rm --force secureship
+
+      - name: Trivy - full vulnerability report (does not block)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          version: ${{ env.TRIVY_VERSION }}
+          image-ref: ${{ env.IMAGE }}
+          format: sarif
+          output: trivy.sarif
+          exit-code: "0"
+
+      - name: Trivy - security gate
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          version: ${{ env.TRIVY_VERSION }}
+          skip-setup-trivy: true
+          image-ref: ${{ env.IMAGE }}
+          format: table
+          severity: ${{ env.TRIVY_BLOCKING_SEVERITIES }}
+          ignore-unfixed: ${{ env.TRIVY_IGNORE_UNFIXED }}
+          exit-code: "1"
+
+      - name: Publish findings to the Security tab
+        if: always() && hashFiles('trivy.sarif') != ''
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          sarif_file: trivy.sarif
+          category: trivy
+
+      - name: Upload Trivy report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: trivy-report
+          path: trivy.sarif
+          if-no-files-found: warn
+
+      - name: Generate SBOM (Syft, CycloneDX)
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          image: ${{ env.IMAGE }}
+          format: cyclonedx-json
+          output-file: sbom.cdx.json
+          artifact-name: sbom.cdx.json
+          upload-release-assets: false
+
+      - name: Show package inventory
+        run: |
+          total="$(jq '.components | length' sbom.cdx.json)"
+          {
+            echo "### Software Bill of Materials"
+            echo ""
+            echo "The image contains **${total}** components. Python packages:"
+            echo ""
+            echo "| Package | Version |"
+            echo "|---|---|"
+            jq --raw-output '.components[] | select(.purl // "" | startswith("pkg:pypi/")) | "| \(.name) | \(.version) |"' sbom.cdx.json | sort --unique
+            echo ""
+            echo "Download the full inventory from the **sbom.cdx.json** artifact."
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+      # Hand the exact image that was scanned to the deploy job.
+      - name: Export scanned image
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: docker save "${IMAGE}" | gzip > image.tar.gz
+
+      - name: Upload scanned image
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: scanned-image
+          path: image.tar.gz
+          retention-days: 1
+          compression-level: 0
+
+  # ---------------------------------------------------------------------------
+  gate:
+    name: Security Gate
+    # Runs even when a scanner fails, so there is always one clear verdict.
+    # Branch protection requires this single job.
+    if: always()
+    needs: [test, sast, secrets, iac, image]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Evaluate all gates
+        env:
+          NEEDS: ${{ toJson(needs) }}
+        run: |
+          label() {
+            case "$1" in
+              test)    echo "Tests and lint" ;;
+              sast)    echo "Semgrep (source code)" ;;
+              secrets) echo "Gitleaks (secrets)" ;;
+              iac)     echo "Checkov (infrastructure as code)" ;;
+              image)   echo "Trivy (container image) and SBOM" ;;
+            esac
+          }
+          failed=0
+          {
+            echo "## Security Gate"
+            echo ""
+            echo "| Check | Result |"
+            echo "|---|---|"
+          } >> "${GITHUB_STEP_SUMMARY}"
+          for job in test sast secrets iac image; do
+            result="$(jq --raw-output --arg job "${job}" '.[$job].result' <<< "${NEEDS}")"
+            if [ "${result}" = "success" ]; then
+              icon="✅ passed"
+            else
+              icon="❌ ${result}"
+              failed=1
+            fi
+            echo "| $(label "${job}") | ${icon} |" >> "${GITHUB_STEP_SUMMARY}"
+          done
+          echo "" >> "${GITHUB_STEP_SUMMARY}"
+          if [ "${failed}" -ne 0 ]; then
+            echo "**Verdict: BLOCKED.** At least one check failed, so this change cannot be deployed." >> "${GITHUB_STEP_SUMMARY}"
+            echo "::error::Security Gate failed. Deployment is blocked."
+            exit 1
+          fi
+          echo "**Verdict: PASSED.** Every check succeeded. This change is allowed to deploy." >> "${GITHUB_STEP_SUMMARY}"
+
+  # ---------------------------------------------------------------------------
+  deploy:
+    name: Deploy to Render
+    needs: [gate, image]
+    # Three conditions, all required: the gate passed (implied by "needs"),
+    # the event is a push to main, and deployment has been switched on.
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.DEPLOY_ENABLED == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    concurrency:
+      group: deploy-production
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      packages: write # push the scanned image to GitHub Container Registry
+    environment:
+      name: production
+      url: ${{ vars.APP_URL }}
+    env:
+      EXPECTED_IMAGE_ID: ${{ needs.image.outputs.image-id }}
+    steps:
+      - name: Download scanned image
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: scanned-image
+
+      - name: Load image and verify it is the one that was scanned
+        run: |
+          docker load --input image.tar.gz
+          actual="$(docker image inspect --format '{{.Id}}' "${IMAGE}")"
+          echo "Scanned image ID: ${EXPECTED_IMAGE_ID}"
+          echo "Loaded image ID:  ${actual}"
+          [ "${actual}" = "${EXPECTED_IMAGE_ID}" ] || { echo "::error::Image does not match the scanned image"; exit 1; }
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push image
+        id: push
+        run: |
+          remote="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/secureship"
+          docker tag "${IMAGE}" "${remote}:${GITHUB_SHA}"
+          docker push "${remote}:${GITHUB_SHA}"
+          # Deploy by digest, not by tag: a digest can never point to other content.
+          digest_ref="$(docker image inspect --format '{{index .RepoDigests 0}}' "${remote}:${GITHUB_SHA}")"
+          echo "image-ref=${digest_ref}" >> "${GITHUB_OUTPUT}"
+          echo "Pushed ${digest_ref}"
+
+      - name: Trigger Render deployment
+        env:
+          # The hook URL contains a secret key. It is passed through the
+          # environment and never echoed; GitHub also masks it in logs.
+          RENDER_DEPLOY_HOOK_URL: ${{ secrets.RENDER_DEPLOY_HOOK_URL }}
+          IMAGE_REF: ${{ steps.push.outputs.image-ref }}
+        run: |
+          if [ -z "${RENDER_DEPLOY_HOOK_URL}" ]; then
+            echo "::error::The RENDER_DEPLOY_HOOK_URL secret is not configured."
+            exit 1
+          fi
+          encoded="$(jq --raw-output --null-input --arg value "${IMAGE_REF}" '$value | @uri')"
+          curl --fail --silent --show-error --max-time 30 --output /dev/null \
+            --request POST "${RENDER_DEPLOY_HOOK_URL}&imgURL=${encoded}"
+          echo "Render accepted the deployment request."
+
+      - name: Verify the live application
+        env:
+          APP_URL: ${{ vars.APP_URL }}
+        run: |
+          if [ -z "${APP_URL}" ]; then
+            echo "::error::The APP_URL variable is not configured."
+            exit 1
+          fi
+          # Wait until the public URL serves the commit that was just scanned.
+          for attempt in $(seq 1 60); do
+            live="$(curl --silent --max-time 10 "${APP_URL}/info" | jq --raw-output '.commit_sha // empty' 2>/dev/null || true)"
+            if [ "${live}" = "${GITHUB_SHA}" ]; then
+              {
+                echo "## Deployed"
+                echo ""
+                echo "${APP_URL} is serving commit \`${GITHUB_SHA}\`, the same image that passed the Security Gate."
+              } >> "${GITHUB_STEP_SUMMARY}"
+              exit 0
+            fi
+            echo "Attempt ${attempt}: live commit is '${live:-unavailable}', waiting..."
+            sleep 15
+          done
+          echo "::error::The live application did not report commit ${GITHUB_SHA} within 15 minutes."
+          exit 1
