@@ -56,7 +56,10 @@ generated reports and the intentionally insecure rule test fixture.
 
 ## 3. Gitleaks (secret detection)
 
-**Scans:** every commit in the Git history, not only the current files.
+**Scans:** every commit in the history of the change being tested
+(`--log-opts=HEAD`), not only the current files. Each branch is judged on its
+own history, so a secret on one unmerged branch blocks that branch and
+nothing else.
 
 **Blocks on:** any detected secret.
 

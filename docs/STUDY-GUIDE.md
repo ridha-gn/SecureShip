@@ -123,8 +123,9 @@ logging rule also matched `secrets.compare_digest(...)`.
 **What:** searches every commit for credentials using regular expressions and
 entropy (how random a string looks).
 
-**How it works:** `fetch-depth: 0` clones the full history. `gitleaks git`
-walks each commit's diff. `--redact` keeps the value out of logs. The binary
+**How it works:** `fetch-depth: 0` clones the full history. `gitleaks git
+--log-opts=HEAD` walks the diff of every commit that leads to the commit
+being tested. `--redact` keeps the value out of logs. The binary
 is downloaded at a pinned version and verified against a SHA-256 checksum
 before it runs.
 
@@ -132,6 +133,7 @@ before it runs.
 
 - *A developer committed a key and deleted it in the next commit. Is that enough?* No. It is still in the history. Revoke and rotate it first, then remove it from history.
 - *What is entropy in this context?* A measure of randomness. Real keys are high-entropy strings, which helps separate them from ordinary words.
+- *Why scope the scan to `HEAD` instead of all branches?* By default Gitleaks scans every branch. In this project that made one branch's leaked key fail every other pull request and `main`. A gate should judge the change in front of it.
 - *How do you prevent secrets reaching the repository at all?* Pre-commit hooks, push protection on the Git host, and keeping secrets in a secret manager or environment variables.
 
 ---
