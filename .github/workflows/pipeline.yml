@@ -357,20 +357,21 @@ jobs:
 
       - name: Show package inventory
         run: |
-          total="$(jq '.components | length' sbom.cdx.json)"
+          os_packages="$(jq '[.components[] | select(.purl // "" | startswith("pkg:apk/"))] | length' sbom.cdx.json)"
+          python_packages="$(jq '[.components[] | select(.purl // "" | startswith("pkg:pypi/"))] | length' sbom.cdx.json)"
           {
             echo "### Software Bill of Materials"
             echo ""
-            echo "The image contains **${total}** components. Python packages:"
+            echo "The image contains **${os_packages}** operating system packages and **${python_packages}** Python packages."
             echo ""
-            echo "| Package | Version |"
+            echo "| Python package | Version |"
             echo "|---|---|"
             jq --raw-output '.components[] | select(.purl // "" | startswith("pkg:pypi/")) | "| \(.name) | \(.version) |"' sbom.cdx.json | sort --unique
             echo ""
-            echo "Download the full inventory from the **sbom.cdx.json** artifact."
+            echo "The complete inventory is in the **sbom.cdx.json** artifact (CycloneDX)."
           } >> "${GITHUB_STEP_SUMMARY}"
 
-      # Hand the exact image that was scanned to the deploy job.
+      # Hand the exact image that was scanned to the publish job.
       - name: Export scanned image
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         run: docker save "${IMAGE}" | gzip > image.tar.gz
@@ -433,23 +434,18 @@ jobs:
           echo "**Verdict: PASSED.** Every check succeeded. This change is allowed to deploy." >> "${GITHUB_STEP_SUMMARY}"
 
   # ---------------------------------------------------------------------------
-  deploy:
-    name: Deploy to Render
+  publish:
+    name: Publish scanned image
     needs: [gate, image]
-    # Three conditions, all required: the gate passed (implied by "needs"),
-    # the event is a push to main, and deployment has been switched on.
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.DEPLOY_ENABLED == 'true'
+    # Only after the gate has passed, and only for a push to main.
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    concurrency:
-      group: deploy-production
-      cancel-in-progress: false
+    timeout-minutes: 10
     permissions:
       contents: read
-      packages: write # push the scanned image to GitHub Container Registry
-    environment:
-      name: production
-      url: ${{ vars.APP_URL }}
+      packages: write # push to GitHub Container Registry
+    outputs:
+      image-ref: ${{ steps.push.outputs.image-ref }}
     env:
       EXPECTED_IMAGE_ID: ${{ needs.image.outputs.image-id }}
     steps:
@@ -458,6 +454,7 @@ jobs:
         with:
           name: scanned-image
 
+      # The image is not rebuilt. What Trivy scanned is what gets published.
       - name: Load image and verify it is the one that was scanned
         run: |
           docker load --input image.tar.gz
@@ -478,18 +475,39 @@ jobs:
         run: |
           remote="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/secureship"
           docker tag "${IMAGE}" "${remote}:${GITHUB_SHA}"
+          docker tag "${IMAGE}" "${remote}:latest"
           docker push "${remote}:${GITHUB_SHA}"
+          docker push "${remote}:latest"
           # Deploy by digest, not by tag: a digest can never point to other content.
           digest_ref="$(docker image inspect --format '{{index .RepoDigests 0}}' "${remote}:${GITHUB_SHA}")"
           echo "image-ref=${digest_ref}" >> "${GITHUB_OUTPUT}"
-          echo "Pushed ${digest_ref}"
+          {
+            echo "## Published"
+            echo ""
+            echo "\`${digest_ref}\`"
+          } >> "${GITHUB_STEP_SUMMARY}"
 
+  # ---------------------------------------------------------------------------
+  deploy:
+    name: Deploy to Render
+    needs: publish
+    # Reached only through gate -> publish, and only when deployment is on.
+    if: vars.DEPLOY_ENABLED == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    concurrency:
+      group: deploy-production
+      cancel-in-progress: false
+    environment:
+      name: production
+      url: ${{ vars.APP_URL }}
+    steps:
       - name: Trigger Render deployment
         env:
           # The hook URL contains a secret key. It is passed through the
           # environment and never echoed; GitHub also masks it in logs.
           RENDER_DEPLOY_HOOK_URL: ${{ secrets.RENDER_DEPLOY_HOOK_URL }}
-          IMAGE_REF: ${{ steps.push.outputs.image-ref }}
+          IMAGE_REF: ${{ needs.publish.outputs.image-ref }}
         run: |
           if [ -z "${RENDER_DEPLOY_HOOK_URL}" ]; then
             echo "::error::The RENDER_DEPLOY_HOOK_URL secret is not configured."

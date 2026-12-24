@@ -15,8 +15,8 @@ deployment, and deployment is impossible when they fail.
 same vulnerability found in production costs an incident. And a check that
 only writes a report is advice; a check that blocks the release is a control.
 
-**How it connects:** five parallel jobs → one `Security Gate` job → a deploy
-job that `needs` the gate.
+**How it connects:** five parallel jobs → one `Security Gate` job → `publish`
+(needs the gate) → `deploy` (needs publish).
 
 **Interview questions**
 
@@ -230,8 +230,8 @@ package.
 
 ## 11. Deployment and "scan what you ship"
 
-**What:** the deploy job pushes the scanned image to GHCR and asks Render to
-run it by digest. It then checks the live `/info` endpoint.
+**What:** the publish job pushes the scanned image to GHCR. The deploy job
+asks Render to run it by digest, then checks the live `/info` endpoint.
 
 **Why not let Render build from the repository?** Then the image in
 production would be a different build from the one that was scanned.
@@ -239,7 +239,7 @@ Deploying the scanned image by digest closes that gap.
 
 **Interview questions**
 
-- *How do you know the deployed image is the scanned one?* The scan job records the image ID; the deploy job verifies it before pushing; Render pulls by digest; `/info` reports the commit.
+- *How do you know the deployed image is the scanned one?* The scan job records the image ID; the publish job verifies it before pushing; Render pulls by digest; `/info` reports the commit.
 - *What is a deploy hook, and what is its risk?* A secret URL that triggers a deployment. Anyone with the URL can trigger one, so it is stored as an environment secret and can be regenerated.
 - *What would you add for production?* Image signing and verification, a staging environment, automatic rollback, and short-lived credentials instead of a static hook.
 

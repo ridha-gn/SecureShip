@@ -30,6 +30,7 @@ ARG COMMIT_SHA=unknown
 
 LABEL org.opencontainers.image.title="SecureShip" \
       org.opencontainers.image.description="FastAPI service deployed through a security-gated pipeline" \
+      org.opencontainers.image.source="https://github.com/ridha-gn/SecureShip" \
       org.opencontainers.image.licenses="MIT" \
       org.opencontainers.image.revision="${COMMIT_SHA}"
 

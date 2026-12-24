@@ -140,14 +140,15 @@ failing scanner cannot be merged.
 
 ## 8. Deployment conditions
 
-The deploy job runs only when **all** of these are true:
+The `publish` job pushes the image to the registry only when **both** of
+these are true:
 
 1. The Security Gate job succeeded.
 2. The event is a push to `main` (never a pull request, never another branch).
-3. The repository variable `DEPLOY_ENABLED` is `true`.
 
-It then verifies that the image it loaded has the same image ID that the
-scan job recorded before pushing and deploying it.
+It first verifies that the image it loaded has the same image ID that the
+scan job recorded. The `deploy` job runs only after `publish` succeeded and
+only when the repository variable `DEPLOY_ENABLED` is `true`.
 
 ## Changing a threshold
 

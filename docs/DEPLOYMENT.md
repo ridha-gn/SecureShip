@@ -7,8 +7,8 @@ The application is hosted on Render's free plan. The design goal is that
 
 1. The `image` job builds the image, scans it with Trivy and saves it as a workflow artifact.
 2. The `gate` job confirms every check passed.
-3. The `deploy` job loads that same image, checks its image ID matches the scanned one, and pushes it to GitHub Container Registry (GHCR).
-4. It calls the Render deploy hook with `imgURL` set to the image's digest.
+3. The `publish` job loads that same image, checks its image ID matches the scanned one, and pushes it to GitHub Container Registry (GHCR).
+4. The `deploy` job calls the Render deploy hook with `imgURL` set to the image's digest.
 5. Render pulls that image and starts it.
 6. The job polls `/info` on the public URL until it reports the commit that was scanned.
 
@@ -21,10 +21,8 @@ the gate cannot reach production.
 ### 1. First pipeline run
 
 Push to `main` once with deployment disabled (the default). The pipeline
-runs every check and skips the deploy job.
-
-To publish the first image, set the repository variable `DEPLOY_ENABLED` to
-`true` after step 4 below. Until then nothing is pushed to GHCR.
+runs every check, publishes the scanned image to GHCR and skips the deploy
+job.
 
 ### 2. Make the image readable by Render
 
@@ -85,7 +83,7 @@ Regenerate**) and update the GitHub secret.
 
 If the hook is unavailable, deploy a specific scanned image by hand:
 
-1. Find the image digest in the `Push image` step of a successful run.
+1. Find the image digest in the summary of the `Publish scanned image` job of a successful run.
 2. In Render: **Manual Deploy → Deploy a specific image** and enter `ghcr.io/<github-username>/secureship@sha256:<digest>`.
 3. Check `https://<app-url>/info` reports the expected `commit_sha`.
 
