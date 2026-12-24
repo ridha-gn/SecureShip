@@ -1,0 +1,6 @@
+# Store text files with LF line endings on every platform. Shell scripts and
+# Dockerfiles break inside Linux containers when they contain CRLF.
+* text=auto eol=lf
+*.png binary
+*.gif binary
+*.mp4 binary
