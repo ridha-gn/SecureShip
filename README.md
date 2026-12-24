@@ -94,7 +94,7 @@ passed and what blocked the release.
 |---|---|---|---|
 | Tests and lint | Pytest, Ruff | A test fails, coverage is under 90%, or lint fails | `test-reports` |
 | SAST | Semgrep | Any finding of severity `ERROR` or `WARNING` | `semgrep-report` |
-| Secret detection | Gitleaks | Any secret anywhere in the Git history | `gitleaks-report` |
+| Secret detection | Gitleaks | Any secret in the history of the change | `gitleaks-report` |
 | IaC security | Checkov | Any failed check, or invalid Terraform | `checkov-report` |
 | Image scan | Trivy | Any `HIGH` or `CRITICAL` vulnerability that has a fix | `trivy-report` |
 | SBOM | Syft | Does not block. Produces the inventory | `sbom.cdx.json` |
@@ -178,7 +178,7 @@ semgrep scan --config p/python --config p/security-audit --config p/owasp-top-te
   --config p/dockerfile --config p/github-actions --config security/semgrep \
   --severity ERROR --severity WARNING --error
 
-gitleaks git --redact --verbose
+gitleaks git --log-opts=HEAD --redact --verbose
 
 checkov --config-file .checkov.yaml
 
