@@ -177,7 +177,11 @@ jobs:
         run: |
           mkdir -p security/reports
           # --redact keeps the secret value itself out of logs and reports.
+          # --log-opts=HEAD scans every commit that leads to the commit being
+          # tested. Without it Gitleaks scans all branches, so a secret on one
+          # unmerged branch would fail every other pull request and main.
           gitleaks git \
+            --log-opts=HEAD \
             --redact \
             --verbose \
             --no-banner \
