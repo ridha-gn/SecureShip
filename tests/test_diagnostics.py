@@ -25,7 +25,7 @@ def test_rejects_anything_but_a_public_ip_address(host: str) -> None:
 
 
 class _FakeConnection:
-    def __enter__(self) -> "_FakeConnection":
+    def __enter__(self) -> _FakeConnection:
         return self
 
     def __exit__(self, *_: object) -> None:
