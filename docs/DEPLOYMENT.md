@@ -81,11 +81,17 @@ Regenerate**) and update the GitHub secret.
 
 ## Manual deployment (fallback)
 
-If the hook is unavailable, deploy a specific scanned image by hand:
+If the hook is unavailable, deploy the scanned image by hand. This procedure
+was used and verified on 2026-12-24.
 
-1. Find the image digest in the summary of the `Publish scanned image` job of a successful run.
-2. In Render: **Manual Deploy → Deploy a specific image** and enter `ghcr.io/<github-username>/secureship@sha256:<digest>`.
-3. Check `https://<app-url>/info` reports the expected `commit_sha`.
+1. Wait for a successful run on `main`. Its `Publish scanned image` job pushes the image as `:<commit-sha>` and `:latest`.
+2. Read the digest of that image from the registry (the package page on GitHub shows it).
+3. In Render: **Manual Deploy → Deploy latest reference**.
+4. On the deploy page, check that **Source** shows the start of the same digest.
+5. Check `https://<app-url>/info` reports the expected `commit_sha`.
+
+The automatic job is stricter: it passes the full digest to Render, so it
+cannot deploy an image pushed between steps 1 and 3.
 
 ## Free plan limitations
 

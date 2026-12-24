@@ -9,6 +9,10 @@
 SecureShip is a DevSecOps portfolio project. A small FastAPI service is the
 payload; the pipeline that guards it is the point.
 
+**Live application:** [secureship-7ttv.onrender.com/docs](https://secureship-7ttv.onrender.com/docs).
+It runs on a free plan that sleeps when idle, so the first request can take
+about a minute.
+
 ## Problem statement
 
 Security checks that run after deployment, or that only produce a report
@@ -113,21 +117,58 @@ Each insecure change is a real pull request in this repository. All insecure
 code is synthetic and unreachable; the "secret" is a random string that
 belongs to no service.
 
-| # | Scenario | What happens |
-|---|---|---|
-| 1 | Secure change merged to `main` | All checks pass, the gate passes, the image is deployed and verified |
-| 2a | A hard-coded API key is committed | Gitleaks fails, the gate blocks, no deployment |
-| 2b | A command injection is introduced | Semgrep fails, the gate blocks, no deployment |
-| 2c | The S3 bucket is made public | Checkov fails, the gate blocks, no deployment |
-| 3 | The problem is fixed and pushed | All checks pass again and the change can be merged and deployed |
+| # | Scenario | What happened | Evidence |
+|---|---|---|---|
+| 1 | Secure change merged to `main` | All checks passed, the gate passed, the scanned image was published | [#4](https://github.com/ridha-gn/SecureShip/pull/4) |
+| 2a | A hard-coded API key is committed | Gitleaks failed, the gate blocked, nothing was published | [#1](https://github.com/ridha-gn/SecureShip/pull/1), [blocked run](https://github.com/ridha-gn/SecureShip/actions/runs/51664356957) |
+| 2b | A command injection is introduced | Semgrep and Ruff failed, the gate blocked | [#2](https://github.com/ridha-gn/SecureShip/pull/2), [blocked run](https://github.com/ridha-gn/SecureShip/actions/runs/51664362332) |
+| 2c | The S3 bucket is made public | Checkov failed five checks, the gate blocked | [#3](https://github.com/ridha-gn/SecureShip/pull/3), [blocked run](https://github.com/ridha-gn/SecureShip/actions/runs/51664370328) |
+| 3 | Each problem is fixed and pushed | All checks passed again. #3 was merged and its image deployed | [passing run](https://github.com/ridha-gn/SecureShip/actions/runs/51666769425) |
 
-Step-by-step instructions to reproduce each one are in
+The findings, the fixes and the steps to reproduce each scenario are in
 [docs/DEMO.md](docs/DEMO.md).
+
+**Demo video:** [secureship-demo.mp4](https://github.com/ridha-gn/SecureShip/releases/download/v1.0.0/secureship-demo.mp4)
+(4 min 42 s, captions, no voice track). Its narration is in
+[docs/VIDEO-SCRIPT.md](docs/VIDEO-SCRIPT.md).
 
 ## Screenshots
 
-<!-- SCREENSHOTS -->
-Screenshots are added after the first verified pipeline runs.
+All screenshots are from real runs in this repository.
+
+**A safe change: every check passes, the gate opens, the image is published**
+
+![Pipeline passed on main](docs/screenshots/01-pipeline-passed.png)
+
+**A leaked API key: Gitleaks fails, the gate blocks, publish and deploy are skipped**
+
+![Blocked by Gitleaks](docs/screenshots/02-blocked-secret-gitleaks.png)
+
+**A command injection: Semgrep and the linter both fail**
+
+![Blocked by Semgrep](docs/screenshots/03-blocked-injection-semgrep.png)
+
+**A public S3 bucket: Checkov fails**
+
+![Blocked by Checkov](docs/screenshots/04-blocked-public-bucket-checkov.png)
+
+**The three pull requests, each with a failed required check**
+
+![Blocked pull requests](docs/screenshots/05-blocked-pull-requests.png)
+
+**After the fix, the same pull request passes**
+
+![Fixed pull request passes](docs/screenshots/07-fixed-public-bucket-passes.png)
+
+**Every run keeps its evidence: scan reports, the SBOM and the scanned image**
+
+![Artifacts](docs/screenshots/08-artifacts-and-sbom.png)
+
+**The deployed application, and the commit it reports**
+
+![Live API documentation](docs/screenshots/09-live-api-docs.png)
+
+![Live info endpoint](docs/screenshots/10-live-info.png)
 
 ## Getting started
 
@@ -224,7 +265,18 @@ that image's digest. The hook URL is stored as a GitHub Actions secret.
 
 Setup instructions are in [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md).
 
-<!-- LIVE-URL -->
+**Live URL:** https://secureship-7ttv.onrender.com (`/docs`, `/health`, `/info`)
+
+**Verified state on 2026-12-24.** The service runs the image that the
+pipeline scanned and published for the latest commit on `main`: `/info`
+returned that commit's SHA and Render reported the same image digest as the
+registry. That deployment was started from the Render dashboard, following
+the manual procedure in [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md).
+
+**Not yet verified.** The `Deploy to Render` job, which calls the deploy
+hook automatically, is implemented but has not run. It stays skipped until
+the hook URL is added as the `RENDER_DEPLOY_HOOK_URL` secret and the
+`DEPLOY_ENABLED` variable is set to `true`.
 
 ### Free hosting limitations
 
@@ -274,7 +326,7 @@ SecureShip/
 │   ├── semgrep/              Custom Semgrep rules and their tests
 │   └── reports/              Local scanner output (not committed)
 ├── infrastructure/terraform/ Secure S3 example scanned by Checkov
-├── docs/                     Gates, demo, deployment and study guide
+├── docs/                     Gates, demo, deployment, study guide, video script, screenshots
 ├── .github/workflows/        The pipeline
 ├── Dockerfile
 ├── .checkov.yaml             Checkov configuration
@@ -291,6 +343,7 @@ SecureShip/
 - [docs/DEMO.md](docs/DEMO.md): reproduce the three scenarios
 - [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md): configure Render and GitHub
 - [docs/STUDY-GUIDE.md](docs/STUDY-GUIDE.md): how each part works, with interview questions
+- [docs/VIDEO-SCRIPT.md](docs/VIDEO-SCRIPT.md): narration for the demo video, scene by scene
 
 ## License
 
