@@ -258,9 +258,11 @@ jobs:
       - name: Check that Checkov reads every workflow
         run: |
           checkov --directory . --framework github_actions --output json --soft-fail > "${RUNNER_TEMP}/workflows.json"
+          jq --raw-output '[(.results.passed_checks + .results.failed_checks)[].file_path] | unique[]' \
+            "${RUNNER_TEMP}/workflows.json"
           for file in .github/workflows/*.yml; do
-            checks="$(jq --arg file "/${file}" \
-              '[(.results.passed_checks + .results.failed_checks)[] | select(.file_path == $file)] | length' \
+            checks="$(jq --arg file "/$(basename "${file}")" \
+              '[(.results.passed_checks + .results.failed_checks)[] | select(.file_path | endswith($file))] | length' \
               "${RUNNER_TEMP}/workflows.json")"
             echo "${file}: ${checks} checks"
             [ "${checks}" -gt 0 ] || { echo "::error file=${file}::Checkov skipped this file"; exit 1; }
@@ -442,10 +444,11 @@ jobs:
           # The higher limit stops the store filling up in the middle of the test.
           docker run --detach --name secureship --publish 127.0.0.1:8000:8000 \
             --env-file "${RUNNER_TEMP}/app.env" \
-            --env SECURESHIP_MAX_FINDINGS=100000 \
+            --env SECURESHIP_MAX_FINDINGS=10000 \
             "${IMAGE}"
           curl --fail --silent --retry 30 --retry-delay 1 --retry-all-errors \
-            --output /dev/null http://127.0.0.1:8000/health
+            --output /dev/null http://127.0.0.1:8000/health \
+            || { docker logs secureship; echo "::error::The application did not start"; exit 1; }
 
       # ZAP reads the OpenAPI document and attacks every endpoint in it.
       - name: Attack the running API
