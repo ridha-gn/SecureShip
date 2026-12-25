@@ -24,6 +24,8 @@ htmlcov/
 # Scanner output generated locally (CI uploads its own as artifacts)
 security/reports/*
 !security/reports/.gitkeep
+# Folder that Checkov creates when run locally with a single output format
+/console,security/
 
 # Editors and OS
 .vscode/
