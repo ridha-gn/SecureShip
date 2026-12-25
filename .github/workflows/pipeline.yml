@@ -423,9 +423,17 @@ jobs:
     needs: image
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash # turns on pipefail, so a crash is not hidden by "| tee"
     env:
       EXPECTED_IMAGE_ID: ${{ needs.image.outputs.image-id }}
     steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
       - name: Download scanned image
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -481,19 +489,20 @@ jobs:
                       then .value.requestBody.content["application/json"].example = {status: "fixed"}
                       else . end)
               ' > openapi.json
-          install --mode 0644 openapi.json zap/openapi.json
+          install --mode 0644 openapi.json security/zap/rules.tsv zap/
           # Count only ZAP's own requests from here on.
           docker logs secureship 2>&1 | wc --lines > "${RUNNER_TEMP}/log-offset"
 
       - name: Attack the running API
         run: |
+          # -c: use the full set of attack rules (see security/zap/rules.tsv).
           # -I: ZAP's own warnings do not set the exit code. The next step
           # applies the threshold. Any other non-zero code is a real error.
           docker run --rm --network host --volume "${PWD}/zap:/zap/wrk:rw" \
             --env-file "${RUNNER_TEMP}/zap.env" \
             "${DAST_IMAGE}" zap-api-scan.py \
-            -t openapi.json -f openapi -I \
-            -J zap.json -r zap.html
+            -t openapi.json -f openapi -c rules.tsv -I \
+            -J zap.json -r zap.html | tee "${RUNNER_TEMP}/zap-output.txt"
 
       # A scan that reached nothing finds nothing. Prove that it did its work.
       - name: Check that the scan reached the protected endpoints
@@ -503,6 +512,12 @@ jobs:
           echo "Responses by method and status:"
           sed --quiet --regexp-extended 's/.*"([A-Z]+) [^"]*" ([0-9]{3}).*/\1 \2/p' zap/access.log | sort | uniq --count
           echo "Requests to the findings API: ${total}"
+          # Rules that matter most here: XSS, path traversal, SQL injection,
+          # command injection. Each one must appear in ZAP's list of results.
+          for rule in 40012 6 40018 90020; do
+            grep --quiet "\[${rule}\]" "${RUNNER_TEMP}/zap-output.txt" \
+              || { echo "::error::ZAP rule ${rule} did not run"; exit 1; }
+          done
           echo "DAST_REQUESTS=${total}" >> "${GITHUB_ENV}"
           # Each kind of write must have succeeded at least once.
           for expected in 'POST .* 201' 'PATCH .* 200' 'DELETE .* 204'; do
