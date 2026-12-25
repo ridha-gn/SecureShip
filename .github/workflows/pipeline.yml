@@ -453,33 +453,66 @@ jobs:
             --output /dev/null http://127.0.0.1:8000/health \
             || { docker logs secureship; echo "::error::The application did not start"; exit 1; }
 
-      # ZAP reads the OpenAPI document and attacks every endpoint in it.
-      - name: Attack the running API
+      # ZAP reads the OpenAPI document and attacks every endpoint in it. Left to
+      # itself it invents invalid values and only ever tests rejected requests.
+      # So give it valid examples: a complete finding and the IDs of real ones.
+      - name: Prepare valid requests for ZAP
         run: |
           mkdir --mode 0777 zap
+          base=http://127.0.0.1:8000
+          umask 077
+          sed 's/^SECURESHIP_API_KEY=\(.*\)$/header = "X-API-Key: \1"/' "${RUNNER_TEMP}/app.env" > "${RUNNER_TEMP}/curl.conf"
+          body='{"title":"DAST sample","severity":"low","scanner":"manual","resource":"app/main.py","cve_id":"CVE-2024-12345","description":"Created for the dynamic test"}'
+          create() {
+            curl --fail --silent --show-error --config "${RUNNER_TEMP}/curl.conf" --json "${body}" \
+              "${base}/api/v1/findings" | jq --raw-output .id
+          }
+          keep_id="$(create)"
+          delete_id="$(create)"
+          curl --fail --silent --show-error "${base}/openapi.json" \
+            | jq --argjson body "${body}" --arg keep "${keep_id}" --arg delete "${delete_id}" --arg base "${base}" '
+                .servers = [{url: $base}]
+                | .paths["/api/v1/findings"].post.requestBody.content["application/json"].example = $body
+                | .paths["/api/v1/findings/{finding_id}"] |= with_entries(
+                    .key as $method
+                    | (.value.parameters[] | select(.name == "finding_id")).example =
+                        (if $method == "delete" then $delete else $keep end)
+                    | if $method == "patch"
+                      then .value.requestBody.content["application/json"].example = {status: "fixed"}
+                      else . end)
+              ' > openapi.json
+          install --mode 0644 openapi.json zap/openapi.json
+          # Count only ZAP's own requests from here on.
+          docker logs secureship 2>&1 | wc --lines > "${RUNNER_TEMP}/log-offset"
+
+      - name: Attack the running API
+        run: |
           # -I: ZAP's own warnings do not set the exit code. The next step
           # applies the threshold. Any other non-zero code is a real error.
           docker run --rm --network host --volume "${PWD}/zap:/zap/wrk:rw" \
             --env-file "${RUNNER_TEMP}/zap.env" \
             "${DAST_IMAGE}" zap-api-scan.py \
-            -t http://127.0.0.1:8000/openapi.json -f openapi -I \
+            -t openapi.json -f openapi -I \
             -J zap.json -r zap.html
 
       # A scan that reached nothing finds nothing. Prove that it did its work.
       - name: Check that the scan reached the protected endpoints
         run: |
-          docker logs secureship > zap/access.log 2>&1
+          docker logs secureship 2>&1 | tail --lines "+$(( $(cat "${RUNNER_TEMP}/log-offset") + 1 ))" > zap/access.log
           total="$(grep --count '/api/v1/findings' zap/access.log || true)"
-          created="$(grep --count '"POST /api/v1/findings HTTP/1.1" 201' zap/access.log || true)"
           echo "Responses by method and status:"
           sed --quiet --regexp-extended 's/.*"([A-Z]+) [^"]*" ([0-9]{3}).*/\1 \2/p' zap/access.log | sort | uniq --count
           echo "Requests to the findings API: ${total}"
-          echo "Authenticated writes that succeeded: ${created}"
           echo "DAST_REQUESTS=${total}" >> "${GITHUB_ENV}"
-          if [ "${total}" -lt 100 ] || [ "${created}" -lt 1 ]; then
-            echo "::error::ZAP did not exercise the API, so its result means nothing."
-            exit 1
-          fi
+          # Each kind of write must have succeeded at least once.
+          for expected in 'POST .* 201' 'PATCH .* 200' 'DELETE .* 204'; do
+            hits="$(grep --count --extended-regexp "\"${expected}" zap/access.log || true)"
+            echo "Successful requests matching '${expected}': ${hits}"
+            if [ "${hits}" -lt 1 ] || [ "${total}" -lt 100 ]; then
+              echo "::error::ZAP did not exercise the API, so its result means nothing."
+              exit 1
+            fi
+          done
 
       - name: ZAP - security gate
         run: |
