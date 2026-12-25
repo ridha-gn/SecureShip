@@ -1,0 +1,124 @@
+name: Weekly scan of the live image
+
+# New vulnerabilities are published every day, but the pipeline scans only when
+# the code changes. This workflow scans the image that is running right now.
+on:
+  schedule:
+    - cron: "23 6 * * 1" # Mondays, 06:23 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: weekly-scan
+  cancel-in-progress: false
+
+env:
+  COSIGN_VERSION: "v3.1.5"
+  IMAGE_SCANNER_VERSION: "v0.77.0" # Trivy
+  # Same thresholds as pipeline.yml. Change them in both files.
+  GATE_IMAGE_SEVERITIES: "HIGH,CRITICAL"
+  GATE_IMAGE_IGNORE_UNFIXED: "true"
+
+jobs:
+  scan:
+    name: Scan the live image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      security-events: write # publish findings to the Security tab
+    steps:
+      - name: Find the image that is live
+        id: live
+        env:
+          APP_URL: ${{ vars.APP_URL }}
+        run: |
+          # The free service sleeps, so the first request can take a minute.
+          commit="$(curl --fail --silent --show-error --max-time 120 --retry 3 --retry-all-errors "${APP_URL}/info" | jq --raw-output .commit_sha)"
+          if ! [[ "${commit}" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::The live application did not report a commit."
+            exit 1
+          fi
+          remote="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/secureship"
+          digest="$(docker buildx imagetools inspect "${remote}:${commit}" --format '{{.Manifest.Digest}}')"
+          {
+            echo "commit=${commit}"
+            echo "image-ref=${remote}@${digest}"
+          } >> "${GITHUB_OUTPUT}"
+          {
+            echo "## Live image"
+            echo ""
+            echo "Commit \`${commit}\`, image \`${remote}@${digest}\`"
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: ${{ env.COSIGN_VERSION }}
+
+      - name: Verify signature
+        env:
+          IMAGE_REF: ${{ steps.live.outputs.image-ref }}
+          LIVE_COMMIT: ${{ steps.live.outputs.commit }}
+        run: |
+          cosign verify "${IMAGE_REF}" \
+            --certificate-identity "https://github.com/${GITHUB_REPOSITORY}/.github/workflows/pipeline.yml@refs/heads/main" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            --certificate-github-workflow-sha "${LIVE_COMMIT}" \
+            --output text
+
+      - name: Trivy - full vulnerability report (does not block)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          version: ${{ env.IMAGE_SCANNER_VERSION }}
+          image-ref: ${{ steps.live.outputs.image-ref }}
+          format: sarif
+          output: trivy-live.sarif
+          exit-code: "0"
+
+      - name: Publish findings to the Security tab
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          sarif_file: trivy-live.sarif
+          category: trivy-live
+
+      - name: Trivy - security gate
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          version: ${{ env.IMAGE_SCANNER_VERSION }}
+          skip-setup-trivy: true
+          image-ref: ${{ steps.live.outputs.image-ref }}
+          format: table
+          severity: ${{ env.GATE_IMAGE_SEVERITIES }}
+          ignore-unfixed: ${{ env.GATE_IMAGE_IGNORE_UNFIXED }}
+          exit-code: "1"
+
+  report:
+    name: Open an issue
+    needs: scan
+    if: failure()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - name: Open or update the issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TITLE: "Weekly scan of the live image failed"
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          body="The weekly scan failed: ${RUN_URL}
+
+          Either the live image now has a fixable HIGH or CRITICAL vulnerability, or the scan could not verify or reach it. The run shows which step failed.
+
+          If it is a vulnerability: update the base image digest or the dependency in a pull request, let the pipeline pass, and deploy the new image."
+          existing="$(gh issue list --state open --search "in:title \"${TITLE}\"" --json number --jq '.[0].number // empty')"
+          if [ -n "${existing}" ]; then
+            gh issue comment "${existing}" --body "${body}"
+          else
+            gh issue create --title "${TITLE}" --body "${body}"
+          fi
