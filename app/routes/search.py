@@ -1,22 +1,15 @@
-"""Search page.
+"""Search endpoint (pipeline demonstration).
 
-INSECURE ON PURPOSE - pipeline demonstration only.
-This file exists only on a demo branch that is never merged or deployed.
+The first version returned the caller's text inside an HTML page without
+escaping it, and the pipeline blocked it. This version returns JSON, so a
+browser never treats the text as markup.
 """
 
 from fastapi import APIRouter
-from fastapi.responses import HTMLResponse
 
 router = APIRouter(prefix="/api/v1/search", tags=["search"])
 
-PAGE = "<html><body><h1>Results</h1><p>No findings match {term}</p></body></html>"
 
-
-def render(term: str) -> str:
-    return PAGE.format(term=term)
-
-
-@router.get("", response_class=HTMLResponse)
-def search(term: str = "sql") -> HTMLResponse:
-    # The caller's text is returned as HTML without escaping.
-    return HTMLResponse(render(term))
+@router.get("")
+def search(term: str = "sql") -> dict[str, str | int]:
+    return {"term": term, "matches": 0}
