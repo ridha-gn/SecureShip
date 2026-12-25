@@ -1,0 +1,8 @@
+# OWASP ZAP rules (tab-separated: rule ID, action, comment).
+#
+# Passing this file makes zap-api-scan.py use every active rule. Without a
+# rules file it uses a small API policy that leaves out cross-site scripting.
+#
+# IGNORE turns an active rule off. The blocking threshold is GATE_DAST_MIN_RISK
+# in .github/workflows/pipeline.yml.
+40026	IGNORE	(Cross Site Scripting DOM Based: drives a real browser, and an API has no JavaScript pages to test)
