@@ -9,7 +9,7 @@ from fastapi import FastAPI
 from app.config import Settings, get_settings
 from app.errors import register_error_handlers
 from app.middleware import register_middleware
-from app.routes import findings, system
+from app.routes import findings, search, system
 from app.services.store import FindingStore, seed_demo_findings
 
 DESCRIPTION = """
@@ -37,6 +37,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     register_error_handlers(app)
     app.include_router(system.router)
     app.include_router(findings.router)
+    app.include_router(search.router)
     return app
 
 
