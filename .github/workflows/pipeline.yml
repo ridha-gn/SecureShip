@@ -31,6 +31,9 @@ env:
   GITLEAKS_SHA256: "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"
   IMAGE_SCANNER_VERSION: "v0.77.0" # Trivy
   TERRAFORM_VERSION: "1.17.3"
+  COSIGN_VERSION: "v3.1.5"
+  # OWASP ZAP, pinned by digest (the "stable" tag on 2026-12-25).
+  DAST_IMAGE: "ghcr.io/zaproxy/zaproxy@sha256:d0fa70b1d435b883ed66ab97f8b50a5406dc75e9fbaeef80a8884293c8f9437c"
 
   # --- Security gate thresholds (explained in docs/SECURITY-GATES.md) ---------
   # Semgrep: findings at these severities fail the build.
@@ -39,6 +42,9 @@ env:
   GATE_IMAGE_SEVERITIES: "HIGH,CRITICAL"
   # ...but only when a fixed version exists, so the team can act on them.
   GATE_IMAGE_IGNORE_UNFIXED: "true"
+  # OWASP ZAP: alerts at this risk or above fail the build.
+  # 1 = low, 2 = medium, 3 = high.
+  GATE_DAST_MIN_RISK: "2"
   # Note: none of these names may start with TRIVY_. Trivy reads every
   # TRIVY_* environment variable as configuration, so a variable such as
   # TRIVY_IGNORE_UNFIXED would silently filter the full report as well.
@@ -241,6 +247,30 @@ jobs:
       - name: Install Checkov
         run: python -m pip install "checkov==${CHECKOV_VERSION}"
 
+      # Checkov skips a workflow, with no message, when its built-in schema does
+      # not know a key. This version does not know the "attestations" permission,
+      # so that one line is commented out in the runner's copy before the scan.
+      - name: Hide the permission Checkov cannot parse
+        run: |
+          sed --in-place 's/^\( *\)\(attestations: \)/\1# \2/' .github/workflows/*.yml
+
+      # Fail loudly if any workflow would still be skipped.
+      - name: Check that Checkov reads every workflow
+        run: |
+          # Scanned from a copy: .checkov.yaml sets "quiet", which would hide the
+          # passed checks that are counted here.
+          mkdir "${RUNNER_TEMP}/copy"
+          cp --recursive .github "${RUNNER_TEMP}/copy/"
+          (cd "${RUNNER_TEMP}/copy" && checkov --directory . --framework github_actions \
+            --output json --soft-fail) > "${RUNNER_TEMP}/workflows.json"
+          for file in .github/workflows/*.yml; do
+            checks="$(jq --arg file "/$(basename "${file}")" \
+              '[(.results.passed_checks + .results.failed_checks)[] | select(.file_path | endswith($file))] | length' \
+              "${RUNNER_TEMP}/workflows.json")"
+            echo "${file}: ${checks} checks"
+            [ "${checks}" -gt 0 ] || { echo "::error file=${file}::Checkov skipped this file"; exit 1; }
+          done
+
       - name: Scan Terraform, Dockerfile and workflows
         run: checkov --config-file .checkov.yaml
 
@@ -375,13 +405,11 @@ jobs:
             echo "The complete inventory is in the **sbom.cdx.json** artifact (CycloneDX)."
           } >> "${GITHUB_STEP_SUMMARY}"
 
-      # Hand the exact image that was scanned to the publish job.
+      # Hand the exact image that was scanned to the dast and publish jobs.
       - name: Export scanned image
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         run: docker save "${IMAGE}" | gzip > image.tar.gz
 
       - name: Upload scanned image
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: scanned-image
@@ -390,12 +418,135 @@ jobs:
           compression-level: 0
 
   # ---------------------------------------------------------------------------
+  dast:
+    name: Dynamic test (OWASP ZAP)
+    needs: image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      EXPECTED_IMAGE_ID: ${{ needs.image.outputs.image-id }}
+    steps:
+      - name: Download scanned image
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: scanned-image
+
+      - name: Start the application
+        run: |
+          docker load --input image.tar.gz
+          [ "$(docker image inspect --format '{{.Id}}' "${IMAGE}")" = "${EXPECTED_IMAGE_ID}" ] \
+            || { echo "::error::Image does not match the scanned image"; exit 1; }
+
+          # A throwaway key, so ZAP can also test the endpoints that need one.
+          # It stays in private files and never reaches the log.
+          umask 077
+          api_key="$(openssl rand -hex 24)"
+          echo "SECURESHIP_API_KEY=${api_key}" > "${RUNNER_TEMP}/app.env"
+          printf 'ZAP_AUTH_HEADER=X-API-Key\nZAP_AUTH_HEADER_VALUE=%s\n' "${api_key}" > "${RUNNER_TEMP}/zap.env"
+
+          # The higher limit stops the store filling up in the middle of the test.
+          docker run --detach --name secureship --publish 127.0.0.1:8000:8000 \
+            --env-file "${RUNNER_TEMP}/app.env" \
+            --env SECURESHIP_MAX_FINDINGS=10000 \
+            "${IMAGE}"
+          curl --fail --silent --retry 30 --retry-delay 1 --retry-all-errors \
+            --output /dev/null http://127.0.0.1:8000/health \
+            || { docker logs secureship; echo "::error::The application did not start"; exit 1; }
+
+      # ZAP reads the OpenAPI document and attacks every endpoint in it. Left to
+      # itself it invents invalid values and only ever tests rejected requests.
+      # So give it valid examples: a complete finding and the IDs of real ones.
+      - name: Prepare valid requests for ZAP
+        run: |
+          mkdir --mode 0777 zap
+          base=http://127.0.0.1:8000
+          umask 077
+          sed 's/^SECURESHIP_API_KEY=\(.*\)$/header = "X-API-Key: \1"/' "${RUNNER_TEMP}/app.env" > "${RUNNER_TEMP}/curl.conf"
+          body='{"title":"DAST sample","severity":"low","scanner":"manual","resource":"app/main.py","cve_id":"CVE-2024-12345","description":"Created for the dynamic test"}'
+          create() {
+            curl --fail --silent --show-error --config "${RUNNER_TEMP}/curl.conf" --json "${body}" \
+              "${base}/api/v1/findings" | jq --raw-output .id
+          }
+          keep_id="$(create)"
+          delete_id="$(create)"
+          curl --fail --silent --show-error "${base}/openapi.json" \
+            | jq --argjson body "${body}" --arg keep "${keep_id}" --arg delete "${delete_id}" --arg base "${base}" '
+                .servers = [{url: $base}]
+                | .paths["/api/v1/findings"].post.requestBody.content["application/json"].example = $body
+                | .paths["/api/v1/findings/{finding_id}"] |= with_entries(
+                    .key as $method
+                    | (.value.parameters[] | select(.name == "finding_id")).example =
+                        (if $method == "delete" then $delete else $keep end)
+                    | if $method == "patch"
+                      then .value.requestBody.content["application/json"].example = {status: "fixed"}
+                      else . end)
+              ' > openapi.json
+          install --mode 0644 openapi.json zap/openapi.json
+          # Count only ZAP's own requests from here on.
+          docker logs secureship 2>&1 | wc --lines > "${RUNNER_TEMP}/log-offset"
+
+      - name: Attack the running API
+        run: |
+          # -I: ZAP's own warnings do not set the exit code. The next step
+          # applies the threshold. Any other non-zero code is a real error.
+          docker run --rm --network host --volume "${PWD}/zap:/zap/wrk:rw" \
+            --env-file "${RUNNER_TEMP}/zap.env" \
+            "${DAST_IMAGE}" zap-api-scan.py \
+            -t openapi.json -f openapi -I \
+            -J zap.json -r zap.html
+
+      # A scan that reached nothing finds nothing. Prove that it did its work.
+      - name: Check that the scan reached the protected endpoints
+        run: |
+          docker logs secureship 2>&1 | tail --lines "+$(( $(cat "${RUNNER_TEMP}/log-offset") + 1 ))" > zap/access.log
+          total="$(grep --count '/api/v1/findings' zap/access.log || true)"
+          echo "Responses by method and status:"
+          sed --quiet --regexp-extended 's/.*"([A-Z]+) [^"]*" ([0-9]{3}).*/\1 \2/p' zap/access.log | sort | uniq --count
+          echo "Requests to the findings API: ${total}"
+          echo "DAST_REQUESTS=${total}" >> "${GITHUB_ENV}"
+          # Each kind of write must have succeeded at least once.
+          for expected in 'POST .* 201' 'PATCH .* 200' 'DELETE .* 204'; do
+            hits="$(grep --count --extended-regexp "\"${expected}" zap/access.log || true)"
+            echo "Successful requests matching '${expected}': ${hits}"
+            if [ "${hits}" -lt 1 ] || [ "${total}" -lt 100 ]; then
+              echo "::error::ZAP did not exercise the API, so its result means nothing."
+              exit 1
+            fi
+          done
+
+      - name: ZAP - security gate
+        run: |
+          {
+            echo "### Dynamic test (OWASP ZAP $(jq --raw-output '."@version"' zap/zap.json))"
+            echo ""
+            echo "ZAP sent **${DAST_REQUESTS}** requests to the findings API."
+            echo ""
+            echo "| Risk | Alert | Instances |"
+            echo "|---|---|---|"
+            jq --raw-output '.site[].alerts[] | "| \(.riskdesc) | \(.alert) | \(.count) |"' zap/zap.json
+          } | tee --append "${GITHUB_STEP_SUMMARY}"
+          blocking="$(jq --argjson min "${GATE_DAST_MIN_RISK}" \
+            '[.site[].alerts[] | select((.riskcode | tonumber) >= $min)] | length' zap/zap.json)"
+          if [ "${blocking}" -ne 0 ]; then
+            echo "::error::ZAP reported ${blocking} alert type(s) at or above the blocking risk level."
+            exit 1
+          fi
+
+      - name: Upload ZAP report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: zap-report
+          path: zap/
+          if-no-files-found: warn
+
+  # ---------------------------------------------------------------------------
   gate:
     name: Security Gate
     # Runs even when a scanner fails, so there is always one clear verdict.
     # Branch protection requires this single job.
     if: always()
-    needs: [test, sast, secrets, iac, image]
+    needs: [test, sast, secrets, iac, image, dast]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -410,6 +561,7 @@ jobs:
               secrets) echo "Gitleaks (secrets)" ;;
               iac)     echo "Checkov (infrastructure as code)" ;;
               image)   echo "Trivy (container image) and SBOM" ;;
+              dast)    echo "OWASP ZAP (running application)" ;;
             esac
           }
           failed=0
@@ -419,7 +571,7 @@ jobs:
             echo "| Check | Result |"
             echo "|---|---|"
           } >> "${GITHUB_STEP_SUMMARY}"
-          for job in test sast secrets iac image; do
+          for job in test sast secrets iac image dast; do
             result="$(jq --raw-output --arg job "${job}" '.[$job].result' <<< "${NEEDS}")"
             if [ "${result}" = "success" ]; then
               icon="✅ passed"
@@ -439,7 +591,7 @@ jobs:
 
   # ---------------------------------------------------------------------------
   publish:
-    name: Publish scanned image
+    name: Publish and sign image
     needs: [gate, image]
     # Only after the gate has passed, and only for a push to main.
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
@@ -448,6 +600,8 @@ jobs:
     permissions:
       contents: read
       packages: write # push to GitHub Container Registry
+      id-token: write # prove this workflow's identity to Sigstore (no stored key)
+      attestations: write # store the provenance and SBOM attestations
     outputs:
       image-ref: ${{ steps.push.outputs.image-ref }}
     env:
@@ -484,18 +638,105 @@ jobs:
           docker push "${remote}:latest"
           # Deploy by digest, not by tag: a digest can never point to other content.
           digest_ref="$(docker image inspect --format '{{index .RepoDigests 0}}' "${remote}:${GITHUB_SHA}")"
-          echo "image-ref=${digest_ref}" >> "${GITHUB_OUTPUT}"
+          {
+            echo "image-ref=${digest_ref}"
+            echo "name=${remote}"
+            echo "digest=${digest_ref#*@}"
+          } >> "${GITHUB_OUTPUT}"
           {
             echo "## Published"
             echo ""
             echo "\`${digest_ref}\`"
           } >> "${GITHUB_STEP_SUMMARY}"
 
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: ${{ env.COSIGN_VERSION }}
+
+      # Keyless signing: Sigstore issues a certificate, valid for minutes, to
+      # this workflow. There is no private key to store, leak or rotate.
+      - name: Sign image
+        env:
+          IMAGE_REF: ${{ steps.push.outputs.image-ref }}
+        run: cosign sign --yes "${IMAGE_REF}"
+
+      - name: Attest build provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ steps.push.outputs.name }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
+          create-storage-record: false
+
+      - name: Download SBOM
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sbom.cdx.json
+
+      - name: Attest SBOM
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ steps.push.outputs.name }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          sbom-path: sbom.cdx.json
+          push-to-registry: true
+          create-storage-record: false
+
+  # ---------------------------------------------------------------------------
+  verify:
+    name: Verify signature and provenance
+    # A separate job with no write access: it trusts only what anyone can check.
+    needs: publish
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      attestations: read
+    env:
+      IMAGE_REF: ${{ needs.publish.outputs.image-ref }}
+      SIGNER_WORKFLOW: ${{ github.repository }}/.github/workflows/pipeline.yml
+    steps:
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: ${{ env.COSIGN_VERSION }}
+
+      # A valid signature is not enough: anyone can sign an image. It must come
+      # from this workflow, on main, for this commit.
+      - name: Verify signature
+        run: |
+          cosign verify "${IMAGE_REF}" \
+            --certificate-identity "https://github.com/${SIGNER_WORKFLOW}@refs/heads/main" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            --certificate-github-workflow-sha "${GITHUB_SHA}" \
+            --output text
+
+      - name: Verify provenance and SBOM attestations
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for predicate in https://slsa.dev/provenance/v1 https://cyclonedx.org/bom; do
+            gh attestation verify "oci://${IMAGE_REF}" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --signer-workflow "${SIGNER_WORKFLOW}" \
+              --source-ref refs/heads/main \
+              --source-digest "${GITHUB_SHA}" \
+              --predicate-type "${predicate}"
+          done
+          {
+            echo "## Verified"
+            echo ""
+            echo "The signature, build provenance and SBOM of \`${IMAGE_REF}\` were made by \`${SIGNER_WORKFLOW}\` on \`main\` for commit \`${GITHUB_SHA}\`."
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+
   # ---------------------------------------------------------------------------
   deploy:
     name: Deploy to Render
-    needs: publish
-    # Reached only through gate -> publish, and only when deployment is on.
+    needs: [publish, verify]
+    # Reached only through gate -> publish -> verify, and only when deployment
+    # is on. An image that fails verification is never deployed.
     if: vars.DEPLOY_ENABLED == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
