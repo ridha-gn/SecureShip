@@ -1,7 +1,11 @@
 # Deployment
 
 The application is hosted on Render's free plan. The design goal is that
-**only the pipeline can deploy, and it deploys exactly the image it scanned.**
+**only an image that the pipeline scanned and signed is deployed.**
+
+The automatic deploy job is implemented but has not run yet: it needs the
+setup in step 4 below. Until then, the owner deploys the signed image by hand,
+as described under [Manual deployment](#manual-deployment-fallback).
 
 ## How it works
 

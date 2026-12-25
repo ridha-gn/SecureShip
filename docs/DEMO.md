@@ -12,8 +12,9 @@ the application, so it cannot be called. The Terraform is never applied.
 1. Open a pull request with a normal change.
 2. All six checks pass and the **Security Gate** job reports `PASSED`.
 3. Merge the pull request. The pipeline runs again on `main`.
-4. The publish job pushes and signs the scanned image, and the verify job checks the signature. The deploy job calls Render and waits.
-5. The run summary shows the public URL serving the new commit. Open `/info` to confirm `commit_sha`.
+4. The publish job pushes and signs the scanned image, and the verify job checks the signature.
+5. Deploy the signed image. Today this is started by hand in Render; the automatic deploy job is [not switched on yet](DEPLOYMENT.md).
+6. Open `/info` on the live site to confirm `commit_sha`.
 
 ## Scenario 2: insecure changes are blocked
 

@@ -21,7 +21,7 @@ only writes a report is advice; a check that blocks the release is a control.
 **Interview questions**
 
 - *What does "shift left" mean?* Moving security checks earlier in the delivery process, toward the developer, where fixing is cheapest.
-- *What is the difference between CI, continuous delivery and continuous deployment?* CI builds and tests every change. Delivery keeps every change releasable with a manual release step. Deployment releases automatically. This project does continuous deployment from `main`.
+- *What is the difference between CI, continuous delivery and continuous deployment?* CI builds and tests every change. Delivery keeps every change releasable with a manual release step. Deployment releases automatically. This project is at continuous delivery today: every merge to `main` produces a signed image, and a person starts the deployment. The job for continuous deployment is written but not switched on yet.
 - *How do you stop people from bypassing the pipeline?* Branch protection requires the gate; the hosting platform has no auto-deploy; the deploy secret is limited to the `main` environment.
 
 ---
@@ -288,7 +288,9 @@ from this pipeline.
 ## 13. Deployment and "scan what you ship"
 
 **What:** the publish job pushes the scanned image to GHCR. The deploy job
-asks Render to run it by digest, then checks the live `/info` endpoint.
+asks Render to run it by digest, then checks the live `/info` endpoint. The
+deploy job is written but not switched on yet, so today the deployment is
+started by hand.
 
 **Why not let Render build from the repository?** Then the image in
 production would be a different build from the one that was scanned.
