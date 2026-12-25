@@ -15,7 +15,7 @@ def test_info_reports_build_details(client: TestClient):
     assert response.status_code == 200
     assert response.json() == {
         "name": "SecureShip",
-        "version": "1.0.0",
+        "version": "1.1.0",
         "environment": "test",
         "commit_sha": "abc1234",
     }

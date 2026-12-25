@@ -15,8 +15,8 @@ deployment, and deployment is impossible when they fail.
 same vulnerability found in production costs an incident. And a check that
 only writes a report is advice; a check that blocks the release is a control.
 
-**How it connects:** five parallel jobs → one `Security Gate` job → `publish`
-(needs the gate) → `deploy` (needs publish).
+**How it connects:** six checks → one `Security Gate` job → `publish` and sign
+(needs the gate) → `verify` → `deploy` (needs both).
 
 **Interview questions**
 
@@ -184,7 +184,7 @@ fails. The second run is the gate: `HIGH,CRITICAL`, `ignore-unfixed`,
 
 - *What is a CVE? What is CVSS?* A CVE is a public identifier for a specific vulnerability. CVSS is a 0 to 10 score of its severity.
 - *Why ignore unfixed vulnerabilities in the gate?* A gate should fail only when someone can act. Unfixed issues are still reported.
-- *The image passed yesterday and fails today with no code change. Why?* A new CVE was published. This is why images should also be rescanned on a schedule.
+- *The image passed yesterday and fails today with no code change. Why?* A new CVE was published. This is why `weekly-scan.yml` rescans the live image every Monday.
 - *How do you reduce image vulnerabilities?* Smaller base images, fewer packages, regular rebuilds, removing build tools.
 - *`apk upgrade` makes builds less reproducible. Why accept that?* Two builds on different days can contain different patch versions. That is a deliberate trade: shipping published security fixes matters more here than bit-for-bit reproducibility, and the SBOM records exactly what each build contains.
 
@@ -203,18 +203,73 @@ package.
 
 - *CycloneDX versus SPDX?* Two SBOM standards. CycloneDX comes from OWASP and is security-focused; SPDX comes from the Linux Foundation and began with licence compliance.
 - *SBOM versus vulnerability scan?* The SBOM is the inventory (what is inside). The scan is a judgement about that inventory at one moment. The SBOM stays useful as new vulnerabilities appear.
-- *Does this project sign the image or the SBOM?* No. That is listed as a future improvement (Cosign, SLSA provenance).
+- *Does this project sign the image or the SBOM?* Both. See section 11.
 
 ---
 
-## 10. GitHub Actions and pipeline hardening
+## 10. OWASP ZAP (DAST)
+
+**What:** dynamic testing. ZAP attacks the application while it runs, from
+the outside, the way an attacker would.
+
+**How it works:** the job starts the container that was just built, creates
+two real findings, and gives ZAP the OpenAPI document with valid example
+values. ZAP then sends thousands of altered requests: scripts, SQL, shell
+commands, file paths. It looks at the responses for signs that an attack
+worked. Medium risk or higher blocks.
+
+**Three gaps found while building it**
+
+| Gap | How it showed | Fix |
+|---|---|---|
+| ZAP invented invalid values, so every write was rejected | The job checks for successful writes and failed | Give ZAP valid examples and real IDs |
+| The default API policy has no cross-site scripting rule | Demo #8 was blocked, but not for its XSS | Pass a rules file, which turns on every active rule |
+| `| tee` can hide a crash | Found while reviewing the change | `shell: bash`, which turns on `pipefail` |
+
+**Interview questions**
+
+- *Why DAST if you already have SAST?* The reflected XSS in #8 passed the tests, Ruff and Semgrep. Only ZAP found it, because it looked at the real response.
+- *How do you know a clean scan is not an empty scan?* Check that it did its work. This job fails unless ZAP created, updated and deleted a record and the key attack rules ran.
+- *How do you test endpoints that need a login?* Give the scanner a credential made for that run only. Here it is a random key that exists only while the container runs.
+- *Should DAST run against production?* An active scan writes data and sends attacks, so run it against a temporary copy. This job uses a container that is thrown away.
+
+---
+
+## 11. Signing, provenance and verification
+
+**What:** every published image carries a signature, a statement of how it
+was built (provenance) and a signed SBOM.
+
+**Why:** a registry only stores images. If someone gets write access to it,
+they can replace one. A signature lets anyone check that an image really came
+from this pipeline.
+
+**How it works (keyless signing)**
+
+1. GitHub gives the job a short-lived identity token (OIDC). It says which repository, workflow, branch and commit is running.
+2. Sigstore's certificate authority, Fulcio, checks the token and issues a certificate valid for about ten minutes.
+3. Cosign signs the image digest, and the signature goes into Rekor, a public log that nobody can edit.
+4. The `verify` job checks the signature **and** the identity in the certificate.
+
+**Interview questions**
+
+- *What does a signature prove, and what does it not?* It proves who published the image and that it has not changed. It does not prove the image is safe. The scans do that job.
+- *Why is a valid signature not enough?* Anyone can sign any image. You must also check the identity: this workflow, on `main`, for this commit.
+- *Why keyless?* A long-lived private key must be stored, protected and rotated, and can leak. Here the key exists for one job.
+- *What is SLSA?* A framework with levels for how trustworthy a build process is. Provenance is its core document: what was built, from which source, by which builder.
+- *What was tested?* A signed image passes. An unsigned image, a wrong workflow and a wrong commit are all rejected.
+- *What is still missing?* Render does not check signatures. On Kubernetes, an admission controller such as Kyverno or the Sigstore policy controller would refuse to start an unsigned image.
+
+---
+
+## 12. GitHub Actions and pipeline hardening
 
 **What:** the workflow in `.github/workflows/pipeline.yml`.
 
 **How it works**
 
 - `on:` triggers on pull requests to `main` and pushes to `main`.
-- Jobs without `needs` run in parallel. `gate` needs all five.
+- Jobs without `needs` run in parallel. `dast` needs the image. `gate` needs all six.
 - `if: always()` on the gate makes it run even when a dependency failed.
 - **Actions pinned to commit SHAs.** A tag such as `v4` can be moved to malicious code; a SHA cannot.
 - **`permissions: contents: read`** at the top. Jobs request extra permissions individually.
@@ -230,7 +285,7 @@ package.
 
 ---
 
-## 11. Deployment and "scan what you ship"
+## 13. Deployment and "scan what you ship"
 
 **What:** the publish job pushes the scanned image to GHCR. The deploy job
 asks Render to run it by digest, then checks the live `/info` endpoint.
@@ -243,19 +298,19 @@ Deploying the scanned image by digest closes that gap.
 
 - *How do you know the deployed image is the scanned one?* The scan job records the image ID; the publish job verifies it before pushing; Render pulls by digest; `/info` reports the commit.
 - *What is a deploy hook, and what is its risk?* A secret URL that triggers a deployment. Anyone with the URL can trigger one, so it is stored as an environment secret and can be regenerated.
-- *What would you add for production?* Image signing and verification, a staging environment, automatic rollback, and short-lived credentials instead of a static hook.
+- *What would you add for production?* Signature checks on the host itself, a staging environment, automatic rollback, and short-lived credentials instead of a static hook.
 
 ---
 
 ## Sixty-second summary for an interview
 
 > SecureShip is a CI/CD pipeline I built where deployment is impossible
-> unless five checks pass: tests, Semgrep for the source code, Gitleaks for
-> secrets across the whole Git history, Checkov for Terraform and the
-> Dockerfile, and Trivy for the container image. They run in parallel and
-> feed a single gate job that branch protection requires. On `main`, the
-> exact image that was scanned is pushed to the registry and deployed by
-> digest, and the pipeline verifies the live service reports that commit. I
-> also generate a CycloneDX SBOM with Syft, pin every action to a commit
-> SHA, and I demonstrated three blocked releases: a leaked key, a command
-> injection and a public S3 bucket.
+> unless six checks pass: tests, Semgrep for the source code, Gitleaks for
+> secrets in the Git history, Checkov for Terraform and the Dockerfile, Trivy
+> for the container image, and OWASP ZAP, which attacks the running
+> application. They feed a single gate job that branch protection requires.
+> On `main`, the exact image that was scanned is published and signed with
+> Cosign, with build provenance and an SBOM, and a separate job verifies all
+> of it. The live image is rescanned every week. I demonstrated four blocked
+> releases: a leaked key, a command injection, a public S3 bucket, and a
+> cross-site scripting flaw that only the dynamic test caught.

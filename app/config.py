@@ -15,7 +15,7 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="SECURESHIP_", extra="ignore")
 
     app_name: str = "SecureShip"
-    version: str = "1.0.0"
+    version: str = "1.1.0"
     environment: str = "development"
     # Baked into the image at build time so a running container can prove
     # which commit it was built from (used by the post-deploy smoke test).

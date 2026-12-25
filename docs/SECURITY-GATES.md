@@ -18,6 +18,7 @@ All thresholds are variables at the top of
 | Gitleaks | Any secret in any commit | none: there is no acceptable number of leaked secrets |
 | Checkov | Any failed check, or invalid Terraform | none: skips are written inline |
 | Trivy | Any `HIGH` or `CRITICAL` vulnerability with a fix | `GATE_IMAGE_SEVERITIES`, `GATE_IMAGE_IGNORE_UNFIXED` |
+| OWASP ZAP | An alert of medium risk or higher, or the scan did not reach the API | `GATE_DAST_MIN_RISK` |
 | Security Gate | Any gate above is not `success` | none |
 
 ## 1. Tests and lint
@@ -85,6 +86,12 @@ skip list.
 severities, so there is no principled way to block "only the important
 ones". Each check is therefore either satisfied or skipped explicitly.
 
+**A silent failure, and its guard:** Checkov skips a workflow file, with no
+message, when the file does not match its built-in schema. This happened
+twice in this project. The job now counts the checks for each workflow file
+and fails if any file has none. The one line Checkov cannot read, the
+`attestations` permission, is commented out in the runner's copy first.
+
 **Exceptions:** six inline skips, each written next to the resource with its
 reason, in [`main.tf`](../infrastructure/terraform/main.tf):
 
@@ -131,7 +138,32 @@ is "are we affected, and where?". With an SBOM per build, that is a search
 through files you already have instead of an investigation of every running
 system.
 
-## 7. The Security Gate job
+## 7. OWASP ZAP (dynamic test)
+
+**Tests:** the image that was just built, running in a container. ZAP reads
+the OpenAPI document and attacks every endpoint in it, using a throwaway API
+key so that the write endpoints are tested too.
+
+**Blocks on:** any alert of medium risk or higher. Low and informational
+alerts are listed in the run summary and the `zap-report` artifact.
+
+**Why this threshold:** medium and high alerts describe something an attacker
+can use or a missing protection with a clear fix. Low alerts are mostly
+hardening hints. The first run reported one, a missing
+`Cross-Origin-Resource-Policy` header, and it was fixed anyway.
+
+**Proof that the scan did its work:** a scan that reaches nothing finds
+nothing, and looks like a pass. The job therefore fails unless ZAP created,
+updated and deleted a finding successfully, and unless the rules for
+cross-site scripting, path traversal, SQL injection and command injection ran.
+Both checks exist because the first versions of this job had those gaps.
+
+**Exceptions:** one rule is turned off in
+[`security/zap/rules.tsv`](../security/zap/rules.tsv): DOM-based cross-site
+scripting. It needs a real browser and a page that runs JavaScript, and this
+API has neither.
+
+## 8. The Security Gate job
 
 Runs with `if: always()` so it produces a verdict even when scanners fail,
 checks that every required job finished with `success`, and writes a result
@@ -141,7 +173,7 @@ a check that did not run has not passed.
 Branch protection on `main` requires this one job, so a pull request with a
 failing scanner cannot be merged.
 
-## 8. Deployment conditions
+## 9. Publishing, signing and deployment conditions
 
 The `publish` job pushes the image to the registry only when **both** of
 these are true:
@@ -150,8 +182,44 @@ these are true:
 2. The event is a push to `main` (never a pull request, never another branch).
 
 It first verifies that the image it loaded has the same image ID that the
-scan job recorded. The `deploy` job runs only after `publish` succeeded and
-only when the repository variable `DEPLOY_ENABLED` is `true`.
+scan job recorded. After the push it adds three signed statements to the
+image digest:
+
+| Statement | Says |
+|---|---|
+| Cosign signature | This workflow published this image |
+| Provenance attestation | Which repository, commit and workflow built it |
+| SBOM attestation | What is inside it |
+
+Signing is **keyless**. GitHub gives the job a short-lived identity token,
+Sigstore exchanges it for a certificate that is valid for minutes, and the
+signature is recorded in a public transparency log. There is no private key
+to store or leak. The log is permanent, and it contains the repository,
+workflow and commit.
+
+The `verify` job then checks all three, with no write access. A valid
+signature alone is not enough, because anyone can sign an image. The
+certificate must name this workflow, on `main`, for this commit.
+
+These cases were tested on 2026-12-25 and are rejected: an unsigned image, an
+image checked against another workflow, and an image checked against another
+commit.
+
+The `deploy` job runs only after `verify` succeeded and only when the
+repository variable `DEPLOY_ENABLED` is `true`.
+
+## 10. Weekly scan of the live image
+
+The pipeline scans only when the code changes, but new vulnerabilities are
+published every day.
+[`weekly-scan.yml`](../.github/workflows/weekly-scan.yml) runs every Monday.
+It asks the live application which commit it runs, finds that image, verifies
+its signature and applies the same Trivy threshold. If any step fails it
+opens an issue, or comments on the one already open.
+
+Both outcomes were tested on 2026-12-25 with runs started by hand. The first found an image from
+before signing existed, rejected it and opened issue #7. The second, after a
+signed image was deployed, passed.
 
 ## Changing a threshold
 

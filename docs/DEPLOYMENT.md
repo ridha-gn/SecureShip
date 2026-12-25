@@ -7,10 +7,11 @@ The application is hosted on Render's free plan. The design goal is that
 
 1. The `image` job builds the image, scans it with Trivy and saves it as a workflow artifact.
 2. The `gate` job confirms every check passed.
-3. The `publish` job loads that same image, checks its image ID matches the scanned one, and pushes it to GitHub Container Registry (GHCR).
-4. The `deploy` job calls the Render deploy hook with `imgURL` set to the image's digest.
-5. Render pulls that image and starts it.
-6. The job polls `/info` on the public URL until it reports the commit that was scanned.
+3. The `publish` job loads that same image, checks its image ID matches the scanned one, pushes it to GitHub Container Registry (GHCR) and signs it.
+4. The `verify` job checks the signature, the build provenance and the SBOM attestation.
+5. The `deploy` job calls the Render deploy hook with `imgURL` set to the image's digest.
+6. Render pulls that image and starts it.
+7. The job polls `/info` on the public URL until it reports the commit that was scanned.
 
 Render image-backed services have no auto-deploy. They change only when the
 deploy hook, the dashboard or the Render API is used, so a push that fails
@@ -84,7 +85,7 @@ Regenerate**) and update the GitHub secret.
 If the hook is unavailable, deploy the scanned image by hand. This procedure
 was used and verified on 2026-12-24.
 
-1. Wait for a successful run on `main`. Its `Publish scanned image` job pushes the image as `:<commit-sha>` and `:latest`.
+1. Wait for a successful run on `main`, including `Verify signature and provenance`. Its `Publish and sign image` job pushes the image as `:<commit-sha>` and `:latest`.
 2. Read the digest of that image from the registry (the package page on GitHub shows it).
 3. In Render: **Manual Deploy → Deploy latest reference**.
 4. On the deploy page, check that **Source** shows the start of the same digest.
